@@ -1,20 +1,29 @@
-//! The macOS backend. A stub until its lane implements it.
+//! The macOS backend, on `NSPasteboard`.
 
-use super::{Backend, Failure, Kind};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{ClassType, Message};
+use objc2_app_kit::{
+    NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardItem, NSPasteboardType,
+    NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeString,
+    NSPasteboardTypeTIFF, NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting,
+};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSString, NSURL};
+
+use super::{Backend, Failure, Kind, apple};
+use crate::Options;
 use crate::error::{Error, ErrorKind, Result};
-use crate::{Options, Selection};
+
+const CONCEALED: &str = "org.nspasteboard.ConcealedType";
 
 pub(crate) struct Macos {
-    #[allow(dead_code)]
-    selection: Selection,
-    #[allow(dead_code)]
     sensitive: bool,
 }
 
 impl Macos {
     pub(crate) fn new(options: &Options, _failure: Failure) -> Result<Macos> {
+        apple::require_clipboard(options)?;
         Ok(Macos {
-            selection: options.selection,
             sensitive: options.sensitive,
         })
     }
@@ -22,22 +31,206 @@ impl Macos {
 
 impl Backend for Macos {
     fn formats(&self) -> Result<Vec<String>> {
-        Err(unsupported(None))
+        apple::locked(|| {
+            let types = NSPasteboard::generalPasteboard().types();
+            Ok(types.map_or_else(Vec::new, |types| apple::names(&types)))
+        })
     }
 
     fn get(&self, kind: Kind<'_>) -> Result<Option<Vec<u8>>> {
-        Err(unsupported(Some(&kind)))
+        apple::locked(|| {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            Ok(match kind {
+                Kind::Text => pasteboard
+                    .stringForType(unsafe { NSPasteboardTypeString })
+                    .map(|text| apple::string(&text).into_bytes()),
+                Kind::Png => return png(&pasteboard),
+                Kind::Files => files(&pasteboard),
+                Kind::Html | Kind::Raw(_) => pasteboard
+                    .dataForType(&native_type(&kind))
+                    .map(|data| data.to_vec()),
+            })
+        })
     }
 
     fn set(&self, items: &[(Kind<'_>, &[u8])]) -> Result<()> {
-        Err(unsupported(items.first().map(|(kind, _)| kind)))
+        let concealed = self.sensitive
+            && !items
+                .iter()
+                .any(|(kind, _)| matches!(kind, Kind::Raw(CONCEALED)));
+        apple::locked(|| {
+            // The marker is in item 0, so it is published with the data.
+            let objects = match items {
+                [] => Vec::new(),
+                [(Kind::Files, list)] => file_items(list, concealed)?,
+                _ => vec![item(items, concealed)?],
+            };
+            let pasteboard = NSPasteboard::generalPasteboard();
+            pasteboard.clearContents();
+            if objects.is_empty() {
+                return Ok(());
+            }
+            let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = objects
+                .into_iter()
+                .map(ProtocolObject::from_retained)
+                .collect();
+            if !pasteboard.writeObjects(&NSArray::from_retained_slice(&objects)) {
+                return Err(apple::os("NSPasteboard writeObjects failed"));
+            }
+            // AppKit sends every item after the first lazily, and they are lost
+            // if the process exits first. Reading `types` sends them now.
+            let _ = pasteboard.types();
+            Ok(())
+        })
     }
 }
 
-fn unsupported(kind: Option<&Kind<'_>>) -> Error {
-    let message = match kind {
-        Some(Kind::Raw(name)) => format!("macOS backend: format {name:?} is not implemented"),
-        _ => "macOS backend is not implemented".to_owned(),
+fn native_type(kind: &Kind<'_>) -> Retained<NSPasteboardType> {
+    match kind {
+        Kind::Text => unsafe { NSPasteboardTypeString }.retain(),
+        Kind::Html => unsafe { NSPasteboardTypeHTML }.retain(),
+        Kind::Png => unsafe { NSPasteboardTypePNG }.retain(),
+        Kind::Files => unsafe { NSPasteboardTypeFileURL }.retain(),
+        Kind::Raw(name) => NSString::from_str(name),
+    }
+}
+
+/// One pasteboard item that holds every value.
+fn item(items: &[(Kind<'_>, &[u8])], concealed: bool) -> Result<Retained<NSPasteboardItem>> {
+    // `NSPasteboardItem` logs to fd 2 when it rejects a type, so check first.
+    if items
+        .iter()
+        .any(|(kind, _)| matches!(kind, Kind::Raw(name) if !is_uti(name)))
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "a raw format name is not a UTI",
+        ));
+    }
+    let item = NSPasteboardItem::new();
+    let marker = concealed.then_some((Kind::Raw(CONCEALED), &[][..]));
+    for (kind, bytes) in items.iter().chain(marker.as_ref()) {
+        let written = match kind {
+            Kind::Text => item.setString_forType(&apple::ns_string(bytes), &native_type(kind)),
+            _ => item.setData_forType(&NSData::with_bytes(bytes), &native_type(kind)),
+        };
+        if !written {
+            return Err(apple::os("NSPasteboardItem rejected a value"));
+        }
+    }
+    Ok(item)
+}
+
+/// The UTI form `NSPasteboardItem` accepts, found by probing AppKit: two or
+/// more dot-separated labels of ASCII letters, digits and inner `-`.
+fn is_uti(name: &str) -> bool {
+    let mut labels = name.split('.');
+    let valid = |label: &str| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     };
-    Error::new(ErrorKind::Unsupported, message)
+    labels.clone().count() >= 2 && labels.all(valid)
+}
+
+/// One `public.file-url` item for each URI, with the marker in item 0.
+fn file_items(list: &[u8], concealed: bool) -> Result<Vec<Retained<NSPasteboardItem>>> {
+    let mut items = Vec::new();
+    for uri in list
+        .split(|&byte| byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter(|line| !line.is_empty())
+    {
+        let url = NSURL::URLWithString(&apple::ns_string(uri))
+            .and_then(|url| url.absoluteString())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid file URL"))?;
+        let item = NSPasteboardItem::new();
+        let mut written = item.setString_forType(&url, unsafe { NSPasteboardTypeFileURL });
+        if concealed && items.is_empty() {
+            written &= item.setData_forType(&NSData::new(), &NSString::from_str(CONCEALED));
+        }
+        if !written {
+            return Err(apple::os("NSPasteboardItem rejected a value"));
+        }
+        items.push(item);
+    }
+    Ok(items)
+}
+
+fn png(pasteboard: &NSPasteboard) -> Result<Option<Vec<u8>>> {
+    if let Some(png) = pasteboard.dataForType(unsafe { NSPasteboardTypePNG }) {
+        return Ok(Some(png.to_vec()));
+    }
+    let Some(tiff) = pasteboard.dataForType(unsafe { NSPasteboardTypeTIFF }) else {
+        return Ok(None);
+    };
+    NSBitmapImageRep::imageRepWithData(&tiff)
+        .and_then(|image| unsafe {
+            image.representationUsingType_properties(
+                NSBitmapImageFileType::PNG,
+                &NSDictionary::new(),
+            )
+        })
+        .map(|png| Some(png.to_vec()))
+        .ok_or_else(|| apple::os("cannot convert the TIFF image to PNG"))
+}
+
+/// The file URLs on the pasteboard as a `text/uri-list`.
+fn files(pasteboard: &NSPasteboard) -> Option<Vec<u8>> {
+    let classes = NSArray::from_slice(&[NSURL::class()]);
+    let yes = NSNumber::numberWithBool(true);
+    let options = NSDictionary::from_slices(
+        &[unsafe { NSPasteboardURLReadingFileURLsOnlyKey }],
+        &[&*yes as &AnyObject],
+    );
+    let urls = unsafe { pasteboard.readObjectsForClasses_options(&classes, Some(&options)) }?;
+    let lines: Vec<String> = urls
+        .iter()
+        .filter_map(|url| url.downcast::<NSURL>().ok())
+        // Finder can give file reference URLs (`file:///.file/id=…`).
+        .filter_map(|url| url.filePathURL()?.absoluteString())
+        .map(|uri| apple::string(&uri))
+        .collect();
+    Some(lines.join("\r\n").into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Each case matches what `NSPasteboardItem setData:forType:` did on macOS.
+    #[test]
+    fn is_uti_matches_appkit() {
+        for name in [
+            "foo.bar",
+            "com.example.x",
+            "public.html",
+            "x-y.z",
+            "COM.EXAMPLE.X",
+            "1.2",
+            "a.b.c.d",
+        ] {
+            assert!(super::is_uti(name), "{name}");
+        }
+        for name in [
+            "",
+            "foo",
+            "a.b c",
+            "text/plain",
+            "com.ex_ample.x",
+            "a..b",
+            ".a",
+            "a.",
+            "NSStringPboardType",
+            "com.é.x",
+            "a.-b",
+            "-a.b",
+            "a.b-",
+            "a.b\0",
+            "com.example.x+y",
+        ] {
+            assert!(!super::is_uti(name), "{name}");
+        }
+    }
 }
