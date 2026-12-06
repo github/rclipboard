@@ -1,20 +1,22 @@
-//! The iOS backend. A stub until its lane implements it.
+//! The iOS backend, on `UIPasteboard`.
 
-use super::{Backend, Failure, Kind};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSMutableDictionary, NSNumber, NSString};
+use objc2_ui_kit::{UIPasteboard, UIPasteboardOptionLocalOnly};
+
+use super::{Backend, Failure, Kind, apple};
+use crate::Options;
 use crate::error::{Error, ErrorKind, Result};
-use crate::{Options, Selection};
 
 pub(crate) struct Ios {
-    #[allow(dead_code)]
-    selection: Selection,
-    #[allow(dead_code)]
     sensitive: bool,
 }
 
 impl Ios {
     pub(crate) fn new(options: &Options, _failure: Failure) -> Result<Ios> {
+        apple::require_clipboard(options)?;
         Ok(Ios {
-            selection: options.selection,
             sensitive: options.sensitive,
         })
     }
@@ -22,22 +24,69 @@ impl Ios {
 
 impl Backend for Ios {
     fn formats(&self) -> Result<Vec<String>> {
-        Err(unsupported(None))
+        apple::locked(|| {
+            let types = unsafe { UIPasteboard::generalPasteboard().pasteboardTypes() };
+            Ok(apple::names(&types))
+        })
     }
 
     fn get(&self, kind: Kind<'_>) -> Result<Option<Vec<u8>>> {
-        Err(unsupported(Some(&kind)))
+        apple::locked(|| {
+            let pasteboard = UIPasteboard::generalPasteboard();
+            Ok(match kind {
+                Kind::Text => {
+                    unsafe { pasteboard.string() }.map(|text| apple::string(&text).into_bytes())
+                }
+                _ => pasteboard
+                    .dataForPasteboardType(&*native_type(&kind)?)
+                    .map(|data| data.to_vec()),
+            })
+        })
     }
 
     fn set(&self, items: &[(Kind<'_>, &[u8])]) -> Result<()> {
-        Err(unsupported(items.first().map(|(kind, _)| kind)))
+        apple::locked(|| {
+            let item = NSMutableDictionary::<NSString, AnyObject>::new();
+            for (kind, bytes) in items {
+                let name = native_type(kind)?;
+                match kind {
+                    Kind::Text | Kind::Html => item.insert(&*name, &apple::ns_string(bytes)),
+                    _ => item.insert(&*name, &NSData::with_bytes(bytes)),
+                }
+            }
+            let pasteboard = UIPasteboard::generalPasteboard();
+            if items.is_empty() {
+                unsafe { pasteboard.setItems(&NSArray::new()) };
+                return Ok(());
+            }
+            let item: &NSDictionary<NSString, AnyObject> = &item;
+            let new_items = NSArray::from_slice(&[item]);
+            if self.sensitive {
+                let yes = NSNumber::numberWithBool(true);
+                let options = NSDictionary::from_slices(
+                    &[unsafe { UIPasteboardOptionLocalOnly }],
+                    &[&*yes as &AnyObject],
+                );
+                unsafe { pasteboard.setItems_options(&new_items, &options) };
+            } else {
+                unsafe { pasteboard.setItems(&new_items) };
+            }
+            Ok(())
+        })
     }
 }
 
-fn unsupported(kind: Option<&Kind<'_>>) -> Error {
-    let message = match kind {
-        Some(Kind::Raw(name)) => format!("iOS backend: format {name:?} is not implemented"),
-        _ => "iOS backend is not implemented".to_owned(),
-    };
-    Error::new(ErrorKind::Unsupported, message)
+fn native_type(kind: &Kind<'_>) -> Result<Retained<NSString>> {
+    Ok(NSString::from_str(match kind {
+        Kind::Text => "public.utf8-plain-text",
+        Kind::Html => "public.html",
+        Kind::Png => "public.png",
+        Kind::Files => {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "iOS has no file paths on the pasteboard",
+            ));
+        }
+        Kind::Raw(name) => name,
+    }))
 }
