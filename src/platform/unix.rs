@@ -1,12 +1,18 @@
 //! Linux and BSD: try Wayland, then X11.
 
 use std::env;
+use std::fmt::Display;
+use std::io::{self, Read};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::wayland::Wayland;
 use super::x11::X11;
-use super::{Backend, Failure};
+use super::{Backend, Failure, Kind};
 use crate::Options;
+use crate::codec::uri_list::to_gnome_copied_files;
 use crate::error::{Error, ErrorKind, Result};
 
 pub(crate) fn new(options: &Options, failure: Failure) -> Result<Box<dyn Backend>> {
@@ -29,4 +35,114 @@ pub(crate) fn new(options: &Options, failure: Failure) -> Result<Box<dyn Backend
 
 fn is_set(name: &str) -> bool {
     env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+/// The no-progress limit for transfers and handoffs (design rule 3).
+pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) const TEXT: &str = "text/plain;charset=utf-8";
+pub(super) const HTML: &str = "text/html";
+pub(super) const PNG: &str = "image/png";
+pub(super) const URI_LIST: &str = "text/uri-list";
+pub(super) const GNOME_FILES: &str = "x-special/gnome-copied-files";
+const MARKER: &str = "x-kde-passwordManagerHint";
+
+/// Native formats, each with its bytes.
+pub(super) type Items<N> = Vec<(N, Arc<[u8]>)>;
+
+/// The native formats for a write, each with its bytes. `text` names the text formats.
+pub(super) fn native_items(
+    items: &[(Kind<'_>, &[u8])],
+    text: &[&str],
+    sensitive: bool,
+) -> Items<String> {
+    let mut native = Vec::new();
+    for &(ref kind, data) in items {
+        let data: Arc<[u8]> = Arc::from(data);
+        let mut push = |name: &str, data: Arc<[u8]>| native.push((name.to_owned(), data));
+        match *kind {
+            Kind::Text => text.iter().for_each(|name| push(name, Arc::clone(&data))),
+            Kind::Html => push(HTML, data),
+            Kind::Png => push(PNG, data),
+            Kind::Files => {
+                push(GNOME_FILES, to_gnome_copied_files(&data).into());
+                push(URI_LIST, data);
+            }
+            Kind::Raw(name) => push(name, data),
+        }
+    }
+    if sensitive && !native.is_empty() && !native.iter().any(|(name, _)| name == MARKER) {
+        native.push((MARKER.to_owned(), Arc::from(&b"secret"[..])));
+    }
+    native
+}
+
+pub(super) fn os(error: impl Display) -> Error {
+    Error::new(ErrorKind::Os, error.to_string())
+}
+
+/// Wakes an event thread that waits in [`poll`].
+pub(super) struct Waker(UnixStream);
+
+/// The event thread's end of a [`Waker`].
+pub(super) struct Wakeup(UnixStream);
+
+pub(super) fn waker() -> io::Result<(Waker, Wakeup)> {
+    let (waker, wakeup) = UnixStream::pair()?;
+    wakeup.set_nonblocking(true)?;
+    Ok((Waker(waker), Wakeup(wakeup)))
+}
+
+impl Waker {
+    pub(super) fn wake(&self) {
+        // MSG_NOSIGNAL: the event thread may have exited and closed its end.
+        // A full buffer already holds a wakeup, so a failed send loses nothing.
+        unsafe {
+            libc::send(
+                self.0.as_raw_fd(),
+                [0u8].as_ptr().cast(),
+                1,
+                libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+            )
+        };
+    }
+}
+
+impl Wakeup {
+    pub(super) fn fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+
+    pub(super) fn drain(&self) {
+        let mut buf = [0; 64];
+        while matches!((&self.0).read(&mut buf), Ok(n) if n > 0) {}
+    }
+}
+
+/// Waits until one of `fds` is ready for `events` or has an error, or until
+/// `deadline`. Returns which fds are ready.
+pub(super) fn poll<const N: usize>(
+    fds: [BorrowedFd<'_>; N],
+    events: libc::c_short,
+    deadline: Option<Instant>,
+) -> io::Result<[bool; N]> {
+    let mut pollfds = fds.map(|fd| libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events,
+        revents: 0,
+    });
+    loop {
+        let timeout = deadline.map_or(-1, |deadline| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as libc::c_int
+        });
+        let result = unsafe { libc::poll(pollfds.as_mut_ptr(), N as libc::nfds_t, timeout) };
+        if result >= 0 {
+            return Ok(pollfds.map(|fd| fd.revents != 0));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }

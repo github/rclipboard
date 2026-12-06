@@ -22,7 +22,16 @@ pub(crate) fn encode(paths: &[PathBuf]) -> Result<Vec<u8>> {
 }
 
 /// Converts a `text/uri-list` into `x-special/gnome-copied-files` data.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn to_gnome_copied_files(uri_list: &[u8]) -> Vec<u8> {
     let mut data = String::from("copy");
     for uri in uris(&String::from_utf8_lossy(uri_list)) {
