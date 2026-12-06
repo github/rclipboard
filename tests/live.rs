@@ -2,7 +2,7 @@
 //! `RCLIPBOARD_LIVE=1` is set, and then they never skip.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 
 use rclipboard::{Clipboard, ErrorKind, Options, Selection};
 
@@ -290,6 +290,38 @@ fn invalid_input_leaves_the_clipboard_unchanged() {
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
     assert_eq!(clipboard.get_text().unwrap().as_deref(), Some("a"));
+}
+
+#[test]
+fn wayland_reads_survive_source_replacement() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    if !UNIX_DESKTOP || is_x11() {
+        return;
+    }
+
+    let clipboard = Arc::new(clipboard);
+    clipboard.set_text("alpha").unwrap();
+    let writer = Arc::clone(&clipboard);
+    let start = Arc::new(Barrier::new(2));
+    std::thread::scope(|scope| {
+        let writer_start = Arc::clone(&start);
+        scope.spawn(move || {
+            writer_start.wait();
+            for index in 0..256 {
+                writer
+                    .set_text(if index % 2 == 0 { "alpha" } else { "beta" })
+                    .unwrap();
+            }
+        });
+
+        start.wait();
+        for _ in 0..256 {
+            let text = clipboard.get_text().unwrap().unwrap();
+            assert!(matches!(text.as_str(), "alpha" | "beta"), "{text:?}");
+        }
+    });
 }
 
 #[test]
