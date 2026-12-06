@@ -8,7 +8,7 @@ const PREFIX: &str = "<html><body><!--StartFragment-->";
 const SUFFIX: &str = "<!--EndFragment--></body></html>";
 
 /// Wraps an HTML fragment in the "HTML Format" header and body.
-#[allow(dead_code)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn encode(html: &str) -> Result<Vec<u8>> {
     if html.contains('\0') {
         return Err(Error::new(
@@ -28,7 +28,7 @@ pub(crate) fn encode(html: &str) -> Result<Vec<u8>> {
 }
 
 /// Returns the fragment of "HTML Format" data.
-#[allow(dead_code)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn decode(data: &[u8]) -> String {
     let data = match data.iter().position(|&b| b == 0) {
         Some(nul) => &data[..nul],

@@ -9,7 +9,7 @@ const V5_HEADER: usize = 124;
 
 /// Converts a 24-bit or 32-bit DIB (`BITMAPINFOHEADER` or `BITMAPV5HEADER`,
 /// then the pixels) into an RGBA PNG.
-#[allow(dead_code)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn to_png(dib: &[u8]) -> Result<Vec<u8>> {
     let header_size = u32_at(dib, 0)? as usize;
     if header_size != INFO_HEADER && header_size != V5_HEADER {
