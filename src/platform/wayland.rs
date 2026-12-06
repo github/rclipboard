@@ -109,6 +109,12 @@ impl Wayland {
         let no_backend =
             |e: &dyn std::fmt::Display| Error::new(ErrorKind::NoBackend, e.to_string());
         let conn = Connection::connect_to_env().map_err(|e| no_backend(&e))?;
+        Self::from_connection(conn, options, failure)
+    }
+
+    fn from_connection(conn: Connection, options: &Options, failure: Failure) -> Result<Wayland> {
+        let no_backend =
+            |e: &dyn std::fmt::Display| Error::new(ErrorKind::NoBackend, e.to_string());
         let (globals, mut queue) =
             registry_queue_init::<State>(&conn).map_err(|e| no_backend(&e))?;
         let qh = queue.handle();
@@ -140,6 +146,7 @@ impl Wayland {
             has_primary: false,
             offer: None,
             source: None,
+            retired: Vec::new(),
             synced: true,
             finished: false,
             writers: Writers::spawn()?,
@@ -334,15 +341,18 @@ impl Writers {
         let (jobs, receiver) = mpsc::channel::<(OwnedFd, Arc<[u8]>)>();
         let receiver = Arc::new(Mutex::new(receiver));
         let idle = Arc::new(AtomicUsize::new(0));
+        let (ready, workers_ready) = mpsc::channel();
         for _ in 0..WRITERS {
             let receiver = Arc::clone(&receiver);
             let idle = Arc::clone(&idle);
+            let ready = ready.clone();
             thread::Builder::new()
                 .name("rclipboard-wayland-writer".to_owned())
                 .spawn(move || {
                     block_sigpipe();
+                    idle.fetch_add(1, Ordering::SeqCst);
+                    let _ = ready.send(());
                     loop {
-                        idle.fetch_add(1, Ordering::SeqCst);
                         let job = receiver
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -351,9 +361,14 @@ impl Writers {
                             return;
                         };
                         write_all(fd, &data);
+                        idle.fetch_add(1, Ordering::SeqCst);
                     }
                 })
                 .map_err(os)?;
+        }
+        drop(ready);
+        for _ in 0..WRITERS {
+            workers_ready.recv().map_err(os)?;
         }
         Ok(Writers { jobs, idle })
     }
@@ -421,6 +436,8 @@ struct State {
     /// The current offer of the configured selection.
     offer: Option<Offer>,
     source: Option<(Source, Items<String>)>,
+    /// Replaced sources stay alive until the compositor cancels them.
+    retired: Vec<(Source, Items<String>)>,
     synced: bool,
     finished: bool,
     writers: Writers,
@@ -438,27 +455,36 @@ impl State {
         }
     }
 
-    fn is_source(&self, id: &ObjectId) -> bool {
-        self.source
-            .as_ref()
-            .is_some_and(|(source, _)| both!(source, source => source.id()) == *id)
-    }
-
     fn send(&mut self, id: &ObjectId, mime: &str, fd: OwnedFd) {
-        if !self.is_source(id) {
-            return;
-        }
-        let items = &self.source.as_ref().unwrap().1;
-        if let Some((_, data)) = items.iter().find(|(name, _)| name == mime) {
-            self.writers.write(fd, Arc::clone(data));
+        let data = self
+            .source
+            .iter()
+            .chain(&self.retired)
+            .find(|(source, _)| both!(source, source => source.id()) == *id)
+            .and_then(|(_, items)| items.iter().find(|(name, _)| name == mime))
+            .map(|(_, data)| Arc::clone(data));
+        if let Some(data) = data {
+            self.writers.write(fd, data);
         }
     }
 
     fn cancelled(&mut self, id: &ObjectId) {
-        if self.is_source(id) {
+        let matches =
+            |(source, _): &(Source, Items<String>)| both!(source, source => source.id()) == *id;
+        if self.source.as_ref().is_some_and(matches) {
             let (source, _) = self.source.take().unwrap();
             both!(source, source => source.destroy());
+        } else if let Some(index) = self.retired.iter().position(matches) {
+            let (source, _) = self.retired.remove(index);
+            both!(source, source => source.destroy());
         }
+    }
+
+    fn replace_source(&mut self, source: Option<Source>, items: Items<String>) {
+        if let Some(old) = self.source.take() {
+            self.retired.push(old);
+        }
+        self.source = source.map(|source| (source, items));
     }
 }
 
@@ -549,10 +575,7 @@ impl EventThread {
                     }
                     source.map(wrap)
                 });
-                if let Some((old, _)) = self.state.source.take() {
-                    both!(old, old => old.destroy());
-                }
-                self.state.source = source.map(|source| (source, items));
+                self.state.replace_source(source, items);
                 self.conn.display().sync(&self.qh, ());
                 self.state.synced = false;
                 self.pending = Some(reply);
@@ -710,3 +733,239 @@ dispatch!(
     zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
     zwlr_data_control_offer_v1::ZwlrDataControlOfferV1
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::Receiver;
+
+    use wayland_protocols_wlr::data_control::v1::server::{
+        zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
+        zwlr_data_control_manager_v1::{self, ZwlrDataControlManagerV1},
+        zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
+    };
+    use wayland_server::{
+        Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
+        backend::{ClientData as ServerClientData, ClientId, DisconnectReason},
+        protocol::wl_seat::WlSeat as ServerSeat,
+    };
+
+    #[test]
+    fn pending_send_survives_source_replacement() {
+        let (server_socket, client_socket) = UnixStream::pair().unwrap();
+        let mut compositor = Compositor::new(server_socket);
+        let conn = Connection::from_socket(client_socket).unwrap();
+        let wayland = Wayland::from_connection(
+            conn,
+            &Options::default(),
+            Arc::new(std::sync::OnceLock::new()),
+        )
+        .unwrap();
+
+        wayland.set(&[(Kind::Text, b"alpha")]).unwrap();
+        wayland.set(&[(Kind::Text, b"beta")]).unwrap();
+        wayland.set(&[(Kind::Text, b"gamma")]).unwrap();
+
+        for expected in [b"alpha".as_slice(), b"beta".as_slice()] {
+            let mut reader = compositor.transfers.recv().unwrap();
+            let mut data = Vec::new();
+            reader.read_to_end(&mut data).unwrap();
+            assert_eq!(data, expected);
+        }
+        drop(wayland);
+        compositor.stop().unwrap();
+    }
+
+    type ServerSource = ZwlrDataControlSourceV1;
+
+    struct ServerState {
+        source: Option<ServerSource>,
+        transfers: mpsc::Sender<io::PipeReader>,
+    }
+
+    struct Compositor {
+        stop: UnixStream,
+        thread: Option<JoinHandle<io::Result<()>>>,
+        transfers: Receiver<io::PipeReader>,
+    }
+
+    impl Compositor {
+        fn new(socket: UnixStream) -> Compositor {
+            let mut display = Display::<ServerState>::new().unwrap();
+            let mut handle = display.handle();
+            let _ = handle.create_global::<ServerState, ServerSeat, _>(1, ());
+            let _ = handle.create_global::<ServerState, ZwlrDataControlManagerV1, _>(1, ());
+            handle
+                .insert_client(socket, Arc::new(TestClientData))
+                .unwrap();
+
+            let (transfer_sender, transfers) = mpsc::channel();
+            let mut state = ServerState {
+                source: None,
+                transfers: transfer_sender,
+            };
+            let (stop, wake) = UnixStream::pair().unwrap();
+            let thread = thread::spawn(move || {
+                loop {
+                    let mut fds = [
+                        libc::pollfd {
+                            fd: display.as_fd().as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
+                    if ready < 0 {
+                        let error = io::Error::last_os_error();
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    if fds[1].revents & libc::POLLIN != 0 {
+                        return Ok(());
+                    }
+                    if fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+                        display.dispatch_clients(&mut state)?;
+                        display.flush_clients()?;
+                    }
+                }
+            });
+            Compositor {
+                stop,
+                thread: Some(thread),
+                transfers,
+            }
+        }
+
+        fn stop(&mut self) -> io::Result<()> {
+            self.stop.write_all(&[1])?;
+            if let Some(thread) = self.thread.take() {
+                thread
+                    .join()
+                    .map_err(|_| io::Error::other("the test compositor thread panicked"))??;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Compositor {
+        fn drop(&mut self) {
+            if self.thread.is_some() {
+                let _ = self.stop.write_all(&[1]);
+                if let Some(thread) = self.thread.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
+    }
+
+    struct TestClientData;
+
+    impl ServerClientData for TestClientData {
+        fn initialized(&self, _: ClientId) {}
+
+        fn disconnected(&self, _: ClientId, _: DisconnectReason) {}
+    }
+
+    impl GlobalDispatch<ServerSeat, ()> for ServerState {
+        fn bind(
+            _: &mut ServerState,
+            _: &DisplayHandle,
+            _: &Client,
+            resource: New<ServerSeat>,
+            _: &(),
+            data_init: &mut DataInit<'_, ServerState>,
+        ) {
+            data_init.init(resource, ());
+        }
+    }
+
+    impl Dispatch<ServerSeat, ()> for ServerState {
+        fn request(
+            _: &mut ServerState,
+            _: &Client,
+            _: &ServerSeat,
+            _: <ServerSeat as Resource>::Request,
+            _: &(),
+            _: &DisplayHandle,
+            _: &mut DataInit<'_, ServerState>,
+        ) {
+        }
+    }
+
+    impl GlobalDispatch<ZwlrDataControlManagerV1, ()> for ServerState {
+        fn bind(
+            _: &mut ServerState,
+            _: &DisplayHandle,
+            _: &Client,
+            resource: New<ZwlrDataControlManagerV1>,
+            _: &(),
+            data_init: &mut DataInit<'_, ServerState>,
+        ) {
+            data_init.init(resource, ());
+        }
+    }
+
+    impl Dispatch<ZwlrDataControlManagerV1, ()> for ServerState {
+        fn request(
+            _: &mut ServerState,
+            _: &Client,
+            _: &ZwlrDataControlManagerV1,
+            request: zwlr_data_control_manager_v1::Request,
+            _: &(),
+            _: &DisplayHandle,
+            data_init: &mut DataInit<'_, ServerState>,
+        ) {
+            match request {
+                zwlr_data_control_manager_v1::Request::CreateDataSource { id } => {
+                    data_init.init(id, ());
+                }
+                zwlr_data_control_manager_v1::Request::GetDataDevice { id, .. } => {
+                    data_init.init(id, ());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<ZwlrDataControlDeviceV1, ()> for ServerState {
+        fn request(
+            state: &mut ServerState,
+            _: &Client,
+            _: &ZwlrDataControlDeviceV1,
+            request: zwlr_data_control_device_v1::Request,
+            _: &(),
+            _: &DisplayHandle,
+            _: &mut DataInit<'_, ServerState>,
+        ) {
+            if let zwlr_data_control_device_v1::Request::SetSelection { source, .. } = request
+                && let Some(old) = std::mem::replace(&mut state.source, source)
+            {
+                let (reader, writer) = io::pipe().unwrap();
+                old.send(TEXT.to_owned(), writer.as_fd());
+                old.cancelled();
+                state.transfers.send(reader).unwrap();
+            }
+        }
+    }
+
+    impl Dispatch<ServerSource, ()> for ServerState {
+        fn request(
+            _: &mut ServerState,
+            _: &Client,
+            _: &ServerSource,
+            _: <ServerSource as Resource>::Request,
+            _: &(),
+            _: &DisplayHandle,
+            _: &mut DataInit<'_, ServerState>,
+        ) {
+        }
+    }
+}
