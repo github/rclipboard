@@ -33,7 +33,7 @@ pub(crate) fn to_gnome_copied_files(uri_list: &[u8]) -> Vec<u8> {
 }
 
 /// Converts an absolute Windows path, as UTF-16, into a `file://` URI.
-#[allow(dead_code)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn windows_path_to_uri(path: &[u16]) -> Result<String> {
     let path = String::from_utf16(path)
         .map_err(|_| invalid("path is not valid Unicode"))?
@@ -72,7 +72,7 @@ pub(crate) fn windows_path_to_uri(path: &[u16]) -> Result<String> {
 
 /// Converts a `file://` URI into a Windows path, or `None` if it names no
 /// local or UNC file or is not valid Unicode.
-#[allow(dead_code)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn uri_to_windows_path(uri: &str) -> Option<String> {
     let (host, path) = split_file_uri(uri)?;
     let path = String::from_utf8(percent_decode(path))
