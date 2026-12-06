@@ -1,0 +1,316 @@
+//! Tests against the real system clipboard. They run only when
+//! `RCLIPBOARD_LIVE=1` is set, and then they never skip.
+
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
+
+use rclipboard::{Clipboard, ErrorKind, Options, Selection};
+
+/// The live tests share the system clipboard, so they run one at a time.
+static LOCK: Mutex<()> = Mutex::new(());
+
+const UNIX_DESKTOP: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+));
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const RAW_NAMES: [&str; 2] = ["com.github.rclipboard.one", "com.github.rclipboard.two"];
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+const RAW_NAMES: [&str; 2] = [
+    "application/x-rclipboard-one",
+    "application/x-rclipboard-two",
+];
+
+/// Android has no PNG or file data, and no raw writes. iOS has no file data.
+const HAS_PNG: bool = !cfg!(target_os = "android");
+const HAS_FILES: bool = !cfg!(any(target_os = "android", target_os = "ios"));
+const HAS_RAW: bool = !cfg!(target_os = "android");
+
+fn assert_unsupported<T>(result: rclipboard::Result<T>) {
+    assert_eq!(result.err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
+}
+
+const SENSITIVE_MARKER: Option<&str> = if cfg!(windows) {
+    Some("ExcludeClipboardContentFromMonitorProcessing")
+} else if cfg!(target_os = "macos") {
+    Some("org.nspasteboard.ConcealedType")
+} else if UNIX_DESKTOP {
+    Some("x-kde-passwordManagerHint")
+} else {
+    None
+};
+
+fn live() -> Option<(MutexGuard<'static, ()>, Clipboard)> {
+    if std::env::var_os("RCLIPBOARD_LIVE").is_none_or(|value| value != "1") {
+        return None;
+    }
+    let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let clipboard = Clipboard::new().expect("RCLIPBOARD_LIVE=1, but Clipboard::new() failed");
+    Some((guard, clipboard))
+}
+
+fn with_selection(selection: Selection) -> rclipboard::Result<Clipboard> {
+    Clipboard::with_options(Options::new().selection(selection))
+}
+
+/// The backend that `unix.rs` picks depends on the session, so a live run on
+/// Linux or a BSD names it in `RCLIPBOARD_LIVE_BACKEND` (`x11` or `wayland`).
+fn is_x11() -> bool {
+    if !UNIX_DESKTOP {
+        return false;
+    }
+    match std::env::var("RCLIPBOARD_LIVE_BACKEND").as_deref() {
+        Ok("x11") => true,
+        Ok("wayland") => false,
+        other => panic!("set RCLIPBOARD_LIVE_BACKEND to x11 or wayland, got {other:?}"),
+    }
+}
+
+/// Clears the clipboard. Returns `false` on Android before API 28, which cannot clear.
+fn clear(clipboard: &Clipboard) -> bool {
+    match clipboard.clear() {
+        Ok(()) => true,
+        Err(error) if cfg!(target_os = "android") && error.kind() == ErrorKind::Unsupported => {
+            false
+        }
+        Err(error) => panic!("clear failed: {error}"),
+    }
+}
+
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let pixels: Vec<u8> = (0..width as usize * height as usize * 4)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    let mut data = Vec::new();
+    let mut encoder = png::Encoder::new(&mut data, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&pixels).unwrap();
+    writer.finish().unwrap();
+    data
+}
+
+#[test]
+fn text_round_trip() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    let text = "héllo\nwörld ✓ 日本";
+    clipboard.set_text(text).unwrap();
+    assert_eq!(clipboard.get_text().unwrap().as_deref(), Some(text));
+}
+
+#[test]
+fn html_round_trip() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    clipboard
+        .set_html("<b>héllo</b> <i>✓</i>", "héllo ✓")
+        .unwrap();
+    assert_eq!(
+        clipboard.get_html().unwrap().as_deref(),
+        Some("<b>héllo</b> <i>✓</i>")
+    );
+    assert_eq!(clipboard.get_text().unwrap().as_deref(), Some("héllo ✓"));
+}
+
+#[test]
+fn png_round_trip() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    let image = png(3, 2);
+    if !HAS_PNG {
+        assert_unsupported(clipboard.set_png(&image));
+        assert_unsupported(clipboard.get_png());
+        return;
+    }
+    clipboard.set_png(&image).unwrap();
+    assert_eq!(clipboard.get_png().unwrap(), Some(image));
+}
+
+#[test]
+fn large_png_round_trip() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    if !HAS_PNG {
+        return;
+    }
+    let image = png(2560, 2048);
+    assert!(image.len() >= 20_000_000, "{} bytes", image.len());
+    clipboard.set_png(&image).unwrap();
+    assert!(clipboard.get_png().unwrap() == Some(image));
+}
+
+#[test]
+fn files_round_trip() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let files = vec![root.join("Cargo.toml"), root.join("src").join("lib.rs")];
+    if !HAS_FILES {
+        assert_unsupported(clipboard.set_files(&files));
+        assert_unsupported(clipboard.get_files());
+        return;
+    }
+    clipboard.set_files(&files).unwrap();
+    assert_eq!(clipboard.get_files().unwrap(), Some(files));
+}
+
+#[test]
+fn clear_removes_every_value() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    clipboard.set_html("<p>x</p>", "x").unwrap();
+    if !clear(&clipboard) {
+        return;
+    }
+    assert_eq!(clipboard.get_text().unwrap(), None);
+    assert_eq!(clipboard.get_html().unwrap(), None);
+    if HAS_PNG {
+        assert_eq!(clipboard.get_png().unwrap(), None);
+    }
+    if HAS_FILES {
+        assert_eq!(clipboard.get_files().unwrap(), None);
+    }
+    if HAS_RAW {
+        clipboard.set_raw(&[(RAW_NAMES[0], b"x")]).unwrap();
+        clipboard.clear().unwrap();
+        assert_eq!(clipboard.get_raw(RAW_NAMES[0]).unwrap(), None);
+    }
+}
+
+#[test]
+fn raw_round_trip() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    let [one, two] = RAW_NAMES;
+    let (one_data, two_data): (&[u8], &[u8]) = (b"\x00\x01first", b"second\xFF");
+    if !HAS_RAW {
+        assert_unsupported(clipboard.set_raw(&[(one, one_data)]));
+        assert_unsupported(clipboard.get_raw(one));
+        return;
+    }
+    clipboard
+        .set_raw(&[(one, one_data), (two, two_data)])
+        .unwrap();
+    let formats = clipboard.formats().unwrap();
+    assert!(formats.iter().any(|f| f == one), "{formats:?}");
+    assert!(formats.iter().any(|f| f == two), "{formats:?}");
+    for (name, data) in [(one, one_data), (two, two_data)] {
+        let read = clipboard.get_raw(name).unwrap().unwrap();
+        if cfg!(windows) {
+            assert!(read.starts_with(data), "{name}: {read:?}");
+        } else {
+            assert_eq!(read, data, "{name}");
+        }
+    }
+}
+
+#[test]
+fn raw_rejects_repeated_and_empty_names() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    let [one, two] = RAW_NAMES;
+    let invalid: [&[(&str, &[u8])]; 3] = [
+        &[(one, b"a"), (one, b"b")],
+        &[(one, b"a"), (two, b"b"), (one, b"c")],
+        &[("", b"a")],
+    ];
+    for items in invalid {
+        assert_eq!(
+            clipboard.set_raw(items).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    assert_eq!(
+        clipboard.get_raw("").unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn sensitive_write_adds_the_marker() {
+    let Some((_guard, _clipboard)) = live() else {
+        return;
+    };
+    let secrets = Clipboard::with_options(Options::new().sensitive(true)).unwrap();
+    secrets.set_text("secret").unwrap();
+    assert_eq!(secrets.get_text().unwrap().as_deref(), Some("secret"));
+    if let Some(marker) = SENSITIVE_MARKER {
+        let formats = secrets.formats().unwrap();
+        assert!(formats.iter().any(|f| f == marker), "{formats:?}");
+    }
+    if clear(&secrets) {
+        assert_eq!(secrets.formats().unwrap(), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn set_replaces_the_whole_clipboard() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    clipboard.set_html("<p>x</p>", "x").unwrap();
+    clipboard.set_text("y").unwrap();
+    assert_eq!(clipboard.get_html().unwrap(), None);
+}
+
+#[test]
+fn invalid_input_leaves_the_clipboard_unchanged() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    let [one, _] = RAW_NAMES;
+    clipboard.set_text("a").unwrap();
+    let error = clipboard.set_raw(&[(one, b"x"), (one, b"y")]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    if is_x11() {
+        let error = clipboard
+            .set_raw(&[("a", b"x"), ("INCR", b"y")])
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+    assert_eq!(clipboard.get_text().unwrap().as_deref(), Some("a"));
+}
+
+#[test]
+fn unix_selections() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    if !UNIX_DESKTOP {
+        return;
+    }
+    if !is_x11() {
+        // Wayland has no secondary selection.
+        assert_unsupported(with_selection(Selection::Secondary));
+        return;
+    }
+    let primary = with_selection(Selection::Primary).unwrap();
+    let secondary = with_selection(Selection::Secondary).unwrap();
+    clipboard.set_text("clipboard").unwrap();
+    primary.set_text("primary").unwrap();
+    secondary.set_text("secondary").unwrap();
+    assert_eq!(clipboard.get_text().unwrap().as_deref(), Some("clipboard"));
+    assert_eq!(primary.get_text().unwrap().as_deref(), Some("primary"));
+    assert_eq!(secondary.get_text().unwrap().as_deref(), Some("secondary"));
+}
