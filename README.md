@@ -4,58 +4,49 @@
 ![MSRV: 1.88](https://img.shields.io/badge/MSRV-1.88-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
-A small, typed, native clipboard library for Rust. It reads and writes the
-OS clipboard on Windows, macOS, Linux and the BSDs (X11 and Wayland), iOS and
-Android. It talks only to the native clipboard APIs, and it never writes to
-stdout or stderr.
+`rclipboard` is a Rust library for native clipboard access on Windows, macOS,
+iOS, Android, Linux, and BSDs.
 
-```rust
-use rclipboard::{Clipboard, Options, Selection};
+## Features
 
-let clipboard = Clipboard::new()?;
-clipboard.set_text("hello")?;
-assert_eq!(clipboard.get_text()?.as_deref(), Some("hello"));
+Text, HTML, RTF, PNG, file paths, and native formats. Supports platform
+selections and sensitive-content hints.
 
-let primary = Clipboard::with_options(Options::new().selection(Selection::Primary))?;
-let secrets = Clipboard::with_options(Options::new().sensitive(true))?;
-secrets.set_text("hunter2")?;
+## Install
+
+```sh
+cargo add rclipboard
 ```
 
-Typed values: text, HTML, RTF, PNG images and file lists. `formats`, `get_raw` and
-`set_raw` use the platform's native format names. Images are PNG bytes; use
-the `image` crate to convert them.
+## Use
 
-Install with `cargo add rclipboard`. Try the example with
-`cargo run --example clip -- formats`.
+```rust
+use rclipboard::Clipboard;
+
+fn main() -> rclipboard::Result<()> {
+    let clipboard = Clipboard::new()?;
+    clipboard.set_text("hello")?;
+    assert_eq!(clipboard.get_text()?.as_deref(), Some("hello"));
+
+    clipboard.set_html("<b>hello</b>", "hello")?;
+    Ok(())
+}
+```
 
 ## Platform notes
 
-- **macOS:** under pasteboard contention, AppKit can log to file descriptor 2
-  by itself. The library cannot stop this.
-- **iOS:** iOS 16 and later can show an "Allow Paste" prompt when the app reads
-  the pasteboard. The getters can trigger it.
-- **Android:** the app must initialize `ndk-context` before `Clipboard::new()`,
-  and call it on the main thread.
-- **Linux and the BSDs:** the crate tries Wayland first, then X11. On X11, the
-  data goes to the clipboard manager when the `Clipboard` drops; without one,
-  the data is lost.
+- macOS: AppKit can log to stderr under pasteboard contention.
+- iOS: No file paths; reads can prompt on iOS 16 and later.
+- Android: Text and HTML only. Initialize `ndk-context` first and use the main thread.
+- Linux and BSDs: Tries Wayland, then X11. Clipboard data may not persist after process exit without a clipboard manager.
 
-## Testing
-
-`ci/check-all.sh` runs `cargo fmt --check`, `cargo clippy` for every supported
-target, and `cargo test`. `RCLIPBOARD_LIVE=1 cargo test --test live` tests the
-real clipboard. On Linux and the BSDs, also set `RCLIPBOARD_LIVE_BACKEND` to
-`x11` or `wayland`, the backend that the session uses. Live tests run on macOS,
-Windows, and X11 and Wayland in Docker. iOS and Android have `cargo clippy`
-checks only.
+Sensitive-content hints vary by platform. Android supports them on API 33 and later.
 
 ## Contributing and support
 
-The [maintainers](.github/CODEOWNERS) welcome [contributions](CONTRIBUTING.md).
-For help, see [SUPPORT.md](SUPPORT.md).
-
-The project is under active development.
+See [CONTRIBUTING.md](CONTRIBUTING.md) to submit changes. See [SUPPORT.md](SUPPORT.md)
+for help and issue reporting. See [CODEOWNERS](.github/CODEOWNERS) for maintainers.
 
 ## License
 
-Licensed under the [MIT license](LICENSE).
+This project is available under the [MIT license](LICENSE).
