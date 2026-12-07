@@ -206,7 +206,16 @@ impl Backend for Wayland {
 
     fn get(&self, kind: Kind<'_>) -> Result<Option<Vec<u8>>> {
         let mime = match kind {
-            Kind::Text => TEXT,
+            Kind::Text => {
+                for mime in [TEXT, "UTF8_STRING", "text/plain"] {
+                    if let Some(pipe) =
+                        self.request(|reply| Command::Get(mime.to_owned(), reply))??
+                    {
+                        return read_all(pipe).map(Some);
+                    }
+                }
+                return Ok(None);
+            }
             Kind::Html => HTML,
             Kind::Png => PNG,
             Kind::Files => URI_LIST,
