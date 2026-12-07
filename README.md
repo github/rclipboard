@@ -40,9 +40,9 @@ Try it with `cargo run --example clip -- formats`.
 `ci/check-all.sh` runs `cargo fmt --check`, `cargo clippy` for every supported
 target, and `cargo test`. `RCLIPBOARD_LIVE=1 cargo test --test live` tests the
 real clipboard. On Linux and the BSDs, also set `RCLIPBOARD_LIVE_BACKEND` to
-`x11` or `wayland`, the backend that the session uses. The live tests run on
-macOS and, in Docker, on X11 and Wayland.
-Windows, iOS and Android are checked with `cargo clippy` only.
+`x11` or `wayland`, the backend that the session uses. Live tests run on macOS,
+Windows, and X11 and Wayland in Docker. iOS and Android have `cargo clippy`
+checks only.
 
 ## License
 
