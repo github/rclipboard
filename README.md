@@ -27,17 +27,6 @@ the `image` crate to convert them.
 
 Try it with `cargo run --example clip -- formats`.
 
-Use `set_rtf(rtf, plain_text)` to copy RTF bytes with a plain-text alternative.
-`get_rtf()` returns `Result<Option<Vec<u8>>>`. The library does not parse RTF
-or convert it to text. Windows data can include a trailing NUL and allocation
-padding. Android returns `ErrorKind::Unsupported`; RTFD uses the raw API.
-
-```sh
-printf '{\\rtf1\\ansi Hello \\b world\\b0}' > hello.rtf
-cargo run --example clip -- set-rtf hello.rtf "Hello world"
-cargo run --example clip -- get-rtf copied.rtf
-```
-
 ## Platform notes
 
 - **macOS:** under pasteboard contention, AppKit can log to file descriptor 2
