@@ -113,6 +113,25 @@ fn text_round_trip() {
 }
 
 #[test]
+fn wayland_reads_plain_text_offer() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    if !UNIX_DESKTOP || is_x11() {
+        return;
+    }
+    let reader = Clipboard::new().unwrap();
+    clipboard
+        .set_raw(&[("text/plain", "héllo".as_bytes())])
+        .unwrap();
+    assert_eq!(reader.get_text().unwrap().as_deref(), Some("héllo"));
+    clipboard
+        .set_raw(&[("text/plain", b"plain"), ("UTF8_STRING", b"preferred")])
+        .unwrap();
+    assert_eq!(reader.get_text().unwrap().as_deref(), Some("preferred"));
+}
+
+#[test]
 fn html_round_trip() {
     let Some((_guard, clipboard)) = live() else {
         return;
