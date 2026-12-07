@@ -25,7 +25,8 @@ Typed values: text, HTML, RTF, PNG images and file lists. `formats`, `get_raw` a
 `set_raw` use the platform's native format names. Images are PNG bytes; use
 the `image` crate to convert them.
 
-Try it with `cargo run --example clip -- formats`.
+Install with `cargo add rclipboard`. Try the example with
+`cargo run --example clip -- formats`.
 
 ## Platform notes
 
@@ -48,6 +49,13 @@ real clipboard. On Linux and the BSDs, also set `RCLIPBOARD_LIVE_BACKEND` to
 Windows, and X11 and Wayland in Docker. iOS and Android have `cargo clippy`
 checks only.
 
+## Contributing and support
+
+The [maintainers](.github/CODEOWNERS) welcome [contributions](CONTRIBUTING.md).
+For help, see [SUPPORT.md](SUPPORT.md).
+
+The project is under active development.
+
 ## License
 
-Licensed under the [MIT license](LICENSE-MIT).
+Licensed under the [MIT license](LICENSE).
