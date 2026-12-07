@@ -80,6 +80,7 @@ fn native_type(kind: &Kind<'_>) -> Result<Retained<NSString>> {
     Ok(NSString::from_str(match kind {
         Kind::Text => "public.utf8-plain-text",
         Kind::Html => "public.html",
+        Kind::Rtf => "public.rtf",
         Kind::Png => "public.png",
         Kind::Files => {
             return Err(Error::new(

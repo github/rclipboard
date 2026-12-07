@@ -278,6 +278,7 @@ fn unsupported(kind: &Kind<'_>) -> Error {
             "Android clipboard data holds no raw bytes, so format {name:?} is not available"
         ),
         Kind::Png => "Android has no clipboard image type".to_owned(),
+        Kind::Rtf => "Android has no clipboard RTF type".to_owned(),
         Kind::Files => "Android has no clipboard file list type".to_owned(),
         Kind::Text | Kind::Html => "Android cannot write this item combination".to_owned(),
     };
