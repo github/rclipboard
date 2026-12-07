@@ -96,6 +96,13 @@ impl Clipboard {
         Ok(self.get(Kind::Html)?.map(utf8))
     }
 
+    /// The RTF bytes on the clipboard, or `None` if it has none.
+    /// The bytes are not parsed or decoded. On Windows they can include a
+    /// trailing NUL and allocation padding. Returns `Unsupported` on Android.
+    pub fn get_rtf(&self) -> Result<Option<Vec<u8>>> {
+        self.get(Kind::Rtf)
+    }
+
     /// The PNG image on the clipboard, or `None` if it has none.
     pub fn get_png(&self) -> Result<Option<Vec<u8>>> {
         self.get(Kind::Png)
@@ -120,6 +127,13 @@ impl Clipboard {
             (Kind::Html, html.as_bytes()),
             (Kind::Text, alt_text.as_bytes()),
         ])
+    }
+
+    /// Writes RTF and its plain-text alternative in one change.
+    /// The caller supplies both representations; the library does not parse
+    /// or validate the RTF. Returns `Unsupported` on Android.
+    pub fn set_rtf(&self, rtf: &[u8], alt_text: &str) -> Result<()> {
+        self.set(&[(Kind::Rtf, rtf), (Kind::Text, alt_text.as_bytes())])
     }
 
     /// Replaces the clipboard with this PNG image.

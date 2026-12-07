@@ -30,6 +30,13 @@ const HAS_PNG: bool = !cfg!(target_os = "android");
 const HAS_FILES: bool = !cfg!(any(target_os = "android", target_os = "ios"));
 const HAS_RAW: bool = !cfg!(target_os = "android");
 
+#[cfg(windows)]
+const RTF_NAMES: &[&str] = &["Rich Text Format"];
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const RTF_NAMES: &[&str] = &["public.rtf"];
+#[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+const RTF_NAMES: &[&str] = &["text/rtf", "application/rtf"];
+
 fn assert_unsupported<T>(result: rclipboard::Result<T>) {
     assert_eq!(result.err().map(|e| e.kind()), Some(ErrorKind::Unsupported));
 }
@@ -144,6 +151,82 @@ fn html_round_trip() {
         Some("<b>héllo</b> <i>✓</i>")
     );
     assert_eq!(clipboard.get_text().unwrap().as_deref(), Some("héllo ✓"));
+}
+
+#[test]
+fn rtf_interoperates_with_native_formats_and_plain_text() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    let rtf = b"{\\rtf1\\ansi\\ansicpg1252 caf\xe9 {\\*\\rclipboard\\bin4 \x00\xff{}}}";
+    clipboard.set_text("unchanged").unwrap();
+    if cfg!(target_os = "android") {
+        assert_unsupported(clipboard.set_rtf(rtf, "caf\u{e9}"));
+        assert_unsupported(clipboard.get_rtf());
+        assert_eq!(clipboard.get_text().unwrap().as_deref(), Some("unchanged"));
+        return;
+    }
+    let reader = Clipboard::new().unwrap();
+    assert_eq!(reader.get_rtf().unwrap(), None);
+    clipboard.set_rtf(rtf, "caf\u{e9}").unwrap();
+    let formats = reader.formats().unwrap();
+    for &name in RTF_NAMES {
+        assert!(formats.iter().any(|format| format == name), "{formats:?}");
+        let bytes = reader.get_raw(name).unwrap().unwrap();
+        if cfg!(windows) {
+            assert!(bytes.starts_with(rtf), "{name}: {bytes:?}");
+            assert_eq!(bytes[rtf.len()], 0);
+        } else {
+            assert_eq!(bytes, rtf, "{name}");
+        }
+    }
+    assert_eq!(reader.get_text().unwrap().as_deref(), Some("caf\u{e9}"));
+
+    for &name in RTF_NAMES {
+        clipboard.set_raw(&[(name, rtf)]).unwrap();
+        let bytes = reader.get_rtf().unwrap().unwrap();
+        if cfg!(windows) {
+            assert!(bytes.starts_with(rtf), "{bytes:?}");
+        } else {
+            assert_eq!(bytes, rtf, "{name}");
+        }
+    }
+    clipboard.set_text("plain").unwrap();
+    assert_eq!(reader.get_rtf().unwrap(), None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn rtf_interoperates_with_macos_clipboard_tools() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    let rtf = b"{\\rtf1\\ansi Hello \\b world\\b0}";
+    clipboard.set_rtf(rtf, "Hello world").unwrap();
+    let output = Command::new("/usr/bin/pbpaste")
+        // The legacy "rtf" spelling can select plain text on current macOS.
+        .args(["-Prefer", "public.rtf"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, rtf);
+
+    let incoming = b"{\\rtf1\\ansi Native \\i RTF\\i0}";
+    let mut child = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let written = child.stdin.take().unwrap().write_all(incoming);
+    let status = child.wait().unwrap();
+    written.unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(
+        clipboard.get_rtf().unwrap().as_deref(),
+        Some(incoming.as_slice())
+    );
 }
 
 #[test]
