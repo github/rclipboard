@@ -76,6 +76,7 @@ const GDI: [u32; 8] = [
 pub(crate) struct Windows {
     sensitive: bool,
     html: u32,
+    rtf: u32,
     png: u32,
     marker: u32,
 }
@@ -91,6 +92,7 @@ impl Windows {
         Ok(Windows {
             sensitive: options.sensitive,
             html: register("HTML Format")?,
+            rtf: register("Rich Text Format")?,
             png: register("PNG")?,
             marker: register(MARKER)?,
         })
@@ -124,6 +126,7 @@ impl Backend for Windows {
         match kind {
             Kind::Text => Ok(read_one(CF_UNICODETEXT as u32)?.map(|text| data::decode_text(&text))),
             Kind::Html => Ok(read_one(self.html)?.map(|html| cf_html::decode(&html).into_bytes())),
+            Kind::Rtf => read_one(self.rtf),
             Kind::Png => self.get_png(),
             Kind::Files => match read_one(CF_HDROP as u32)? {
                 Some(drop) => Ok(data::uri_list(&data::dropfiles_paths(&drop, ansi_to_wide)?)),
@@ -142,6 +145,13 @@ impl Backend for Windows {
                     self.html,
                     cf_html::encode(&String::from_utf8_lossy(bytes))?.into(),
                 ),
+                Kind::Rtf => {
+                    // Some RTF consumers require a terminal NUL, unlike the OS.
+                    let mut rtf = Vec::with_capacity(bytes.len() + 1);
+                    rtf.extend_from_slice(bytes);
+                    rtf.push(0);
+                    (self.rtf, Cow::Owned(rtf))
+                }
                 Kind::Png => (self.png, Cow::Borrowed(*bytes)),
                 Kind::Files => (CF_HDROP as u32, data::encode_dropfiles(bytes)?.into()),
                 Kind::Raw(name) => (raw_id(name)?, Cow::Borrowed(*bytes)),

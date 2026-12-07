@@ -5,8 +5,9 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{ClassType, Message};
 use objc2_app_kit::{
     NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardItem, NSPasteboardType,
-    NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeString,
-    NSPasteboardTypeTIFF, NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting,
+    NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeRTF,
+    NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardURLReadingFileURLsOnlyKey,
+    NSPasteboardWriting,
 };
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSString, NSURL};
 
@@ -46,7 +47,7 @@ impl Backend for Macos {
                     .map(|text| apple::string(&text).into_bytes()),
                 Kind::Png => return png(&pasteboard),
                 Kind::Files => files(&pasteboard),
-                Kind::Html | Kind::Raw(_) => pasteboard
+                Kind::Html | Kind::Rtf | Kind::Raw(_) => pasteboard
                     .dataForType(&native_type(&kind))
                     .map(|data| data.to_vec()),
             })
@@ -89,6 +90,7 @@ fn native_type(kind: &Kind<'_>) -> Retained<NSPasteboardType> {
     match kind {
         Kind::Text => unsafe { NSPasteboardTypeString }.retain(),
         Kind::Html => unsafe { NSPasteboardTypeHTML }.retain(),
+        Kind::Rtf => unsafe { NSPasteboardTypeRTF }.retain(),
         Kind::Png => unsafe { NSPasteboardTypePNG }.retain(),
         Kind::Files => unsafe { NSPasteboardTypeFileURL }.retain(),
         Kind::Raw(name) => NSString::from_str(name),

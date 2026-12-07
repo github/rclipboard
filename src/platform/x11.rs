@@ -23,8 +23,8 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
 
 use super::unix::{
-    GNOME_FILES, HTML, Items, PNG, TEXT, TIMEOUT, URI_LIST, Waker, Wakeup, native_items, os, poll,
-    waker,
+    GNOME_FILES, HTML, Items, PNG, RTF, TEXT, TIMEOUT, URI_LIST, Waker, Wakeup, native_items, os,
+    poll, waker,
 };
 use super::{Backend, Failure, Kind};
 use crate::error::{Error, ErrorKind, Result};
@@ -150,6 +150,7 @@ impl Backend for X11 {
         let names: &[&str] = match kind {
             Kind::Text => &["UTF8_STRING", TEXT, "STRING", "TEXT"],
             Kind::Html => &[HTML],
+            Kind::Rtf => &RTF,
             Kind::Png => &[PNG],
             Kind::Files => &[URI_LIST, GNOME_FILES],
             Kind::Raw(name) => {

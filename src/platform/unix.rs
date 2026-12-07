@@ -42,6 +42,7 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) const TEXT: &str = "text/plain;charset=utf-8";
 pub(super) const HTML: &str = "text/html";
+pub(super) const RTF: [&str; 2] = ["text/rtf", "application/rtf"];
 pub(super) const PNG: &str = "image/png";
 pub(super) const URI_LIST: &str = "text/uri-list";
 pub(super) const GNOME_FILES: &str = "x-special/gnome-copied-files";
@@ -63,6 +64,7 @@ pub(super) fn native_items(
         match *kind {
             Kind::Text => text.iter().for_each(|name| push(name, Arc::clone(&data))),
             Kind::Html => push(HTML, data),
+            Kind::Rtf => RTF.iter().for_each(|name| push(name, Arc::clone(&data))),
             Kind::Png => push(PNG, data),
             Kind::Files => {
                 push(GNOME_FILES, to_gnome_copied_files(&data).into());

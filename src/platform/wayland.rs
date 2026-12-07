@@ -28,7 +28,7 @@ use wayland_protocols_wlr::data_control::v1::client::{
 };
 
 use super::unix::{
-    HTML, Items, PNG, TEXT, TIMEOUT, URI_LIST, Waker, Wakeup, native_items, os, poll, waker,
+    HTML, Items, PNG, RTF, TEXT, TIMEOUT, URI_LIST, Waker, Wakeup, native_items, os, poll, waker,
 };
 use super::{Backend, Failure, Kind};
 use crate::error::{Error, ErrorKind, Result};
@@ -205,28 +205,22 @@ impl Backend for Wayland {
     }
 
     fn get(&self, kind: Kind<'_>) -> Result<Option<Vec<u8>>> {
-        let mime = match kind {
-            Kind::Text => {
-                for mime in [TEXT, "UTF8_STRING", "text/plain"] {
-                    if let Some(pipe) =
-                        self.request(|reply| Command::Get(mime.to_owned(), reply))??
-                    {
-                        return read_all(pipe).map(Some);
-                    }
-                }
-                return Ok(None);
-            }
-            Kind::Html => HTML,
-            Kind::Png => PNG,
-            Kind::Files => URI_LIST,
+        let mimes: &[&str] = match kind {
+            Kind::Text => &[TEXT, "UTF8_STRING", "text/plain"],
+            Kind::Html => &[HTML],
+            Kind::Rtf => &RTF,
+            Kind::Png => &[PNG],
+            Kind::Files => &[URI_LIST],
             // `formats()` can return a peer's name grown by U+FFFD replacements.
             Kind::Raw(name) if !fits(name) => return Ok(None),
-            Kind::Raw(name) => name,
+            Kind::Raw(ref name) => std::slice::from_ref(name),
         };
-        let Some(pipe) = self.request(|reply| Command::Get(mime.to_owned(), reply))?? else {
-            return Ok(None);
-        };
-        read_all(pipe).map(Some)
+        for &mime in mimes {
+            if let Some(pipe) = self.request(|reply| Command::Get(mime.to_owned(), reply))?? {
+                return read_all(pipe).map(Some);
+            }
+        }
+        Ok(None)
     }
 
     fn set(&self, items: &[(Kind<'_>, &[u8])]) -> Result<()> {

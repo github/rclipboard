@@ -65,11 +65,12 @@ pub(crate) trait Backend: Send + Sync {
 }
 
 /// The value kinds that a backend reads and writes. `Text` and `Html` are
-/// UTF-8, `Files` is a CRLF-separated `text/uri-list`, and `Raw` is a native
-/// format, unchanged.
+/// UTF-8, `Rtf` holds opaque bytes, `Files` is a CRLF-separated `text/uri-list`,
+/// and `Raw` is a native format, unchanged.
 pub(crate) enum Kind<'a> {
     Text,
     Html,
+    Rtf,
     Png,
     Files,
     Raw(&'a str),

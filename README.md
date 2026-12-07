@@ -21,7 +21,7 @@ let secrets = Clipboard::with_options(Options::new().sensitive(true))?;
 secrets.set_text("hunter2")?;
 ```
 
-Typed values: text, HTML, PNG images and file lists. `formats`, `get_raw` and
+Typed values: text, HTML, RTF, PNG images and file lists. `formats`, `get_raw` and
 `set_raw` use the platform's native format names. Images are PNG bytes; use
 the `image` crate to convert them.
 
