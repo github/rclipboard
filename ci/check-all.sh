@@ -16,6 +16,6 @@ aarch64-linux-android
 cargo fmt --check
 for target in $targets; do
     echo "clippy: $target"
-    cargo clippy --quiet --all-targets --target "$target" -- -D warnings
+    cargo clippy --locked --quiet --all-targets --target "$target" -- -D warnings
 done
-cargo test
+cargo test --locked
