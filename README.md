@@ -1,5 +1,9 @@
 # rclipboard
 
+[![CI](https://github.com/github/rclipboard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/github/rclipboard/actions/workflows/ci.yml)
+![MSRV: 1.88](https://img.shields.io/badge/MSRV-1.88-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue)
+
 A small, typed, native clipboard library for Rust. It reads and writes the
 OS clipboard on Windows, macOS, Linux and the BSDs (X11 and Wayland), iOS and
 Android. It talks only to the native clipboard APIs, and it never writes to
