@@ -6,6 +6,7 @@ rust-version = "1.88"
 license = "MIT"
 description = "A small, typed, native clipboard library"
 readme = "README.md"
+repository = "https://github.com/github/rclipboard"
 keywords = ["clipboard", "pasteboard", "copy", "paste"]
 categories = ["os", "gui"]
 
