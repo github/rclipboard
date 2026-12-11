@@ -22,10 +22,10 @@ use windows_sys::Win32::System::Ole::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
 
-use super::{Backend, Failure, Kind};
+use super::{Backend, Failure, Kind, mime};
 use crate::codec::{cf_html, dib};
 use crate::error::{Error, ErrorKind, Result};
-use crate::{Options, Selection};
+use crate::{Image, Options, Selection};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_millis(10);
@@ -97,14 +97,6 @@ impl Windows {
             marker: register(MARKER)?,
         })
     }
-
-    fn get_png(&self) -> Result<Option<Vec<u8>>> {
-        match read_first(&[self.png, CF_DIBV5 as u32, CF_DIB as u32])? {
-            None => Ok(None),
-            Some((id, png)) if id == self.png => Ok(Some(data::trim_png(&png).to_vec())),
-            Some((_, dib)) => dib::to_png(&dib).map(Some),
-        }
-    }
 }
 
 impl Backend for Windows {
@@ -127,7 +119,7 @@ impl Backend for Windows {
             Kind::Text => Ok(read_one(CF_UNICODETEXT as u32)?.map(|text| data::decode_text(&text))),
             Kind::Html => Ok(read_one(self.html)?.map(|html| cf_html::decode(&html).into_bytes())),
             Kind::Rtf => read_one(self.rtf),
-            Kind::Png => self.get_png(),
+            Kind::Png => Ok(read_one(self.png)?.map(|png| data::trim_png(&png).to_vec())),
             Kind::Files => match read_one(CF_HDROP as u32)? {
                 Some(drop) => Ok(data::uri_list(&data::dropfiles_paths(&drop, ansi_to_wide)?)),
                 None => Ok(None),
@@ -136,8 +128,46 @@ impl Backend for Windows {
         }
     }
 
+    fn get_image(&self) -> Result<Option<Image>> {
+        if let Some(png) = self.get(Kind::Png)? {
+            return Ok(Some(Image {
+                mime: mime::PNG,
+                data: png,
+            }));
+        }
+        // If the PNG converter supports neither DIB layout, return the DIB as
+        // BMP. CF_DIB, read last, wins there: Windows makes it from CF_DIBV5,
+        // and decoders handle its short header best.
+        let (mut bitmap, mut error) = (None, None);
+        for id in [CF_DIBV5 as u32, CF_DIB as u32] {
+            let Some(dib) = read_one(id)? else {
+                continue;
+            };
+            match dib::to_png(&dib) {
+                Ok(png) => {
+                    return Ok(Some(Image {
+                        mime: mime::PNG,
+                        data: png,
+                    }));
+                }
+                Err(e) if e.kind() == ErrorKind::Unsupported => bitmap = Some(dib),
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+        match (bitmap, error) {
+            (Some(dib), _) => Ok(Some(Image {
+                mime: mime::BMP,
+                data: dib::to_bmp(&dib)?,
+            })),
+            (None, Some(error)) => Err(error),
+            (None, None) => Ok(None),
+        }
+    }
+
     fn set(&self, items: &[(Kind<'_>, &[u8])]) -> Result<()> {
-        let mut blocks: Vec<(u32, Cow<'_, [u8]>)> = Vec::with_capacity(items.len() + 1);
+        let mut blocks: Vec<(u32, Cow<'_, [u8]>)> = Vec::with_capacity(items.len() + 2);
         for (kind, bytes) in items {
             let block = match kind {
                 Kind::Text => (CF_UNICODETEXT as u32, data::encode_text(bytes)?.into()),
@@ -152,7 +182,11 @@ impl Backend for Windows {
                     rtf.push(0);
                     (self.rtf, Cow::Owned(rtf))
                 }
-                Kind::Png => (self.png, Cow::Borrowed(*bytes)),
+                Kind::Png => {
+                    // PNG first: readers take the first format that they know.
+                    blocks.push((self.png, Cow::Borrowed(*bytes)));
+                    (CF_DIBV5 as u32, dib::from_png(bytes)?.into())
+                }
                 Kind::Files => (CF_HDROP as u32, data::encode_dropfiles(bytes)?.into()),
                 Kind::Raw(name) => (raw_id(name)?, Cow::Borrowed(*bytes)),
             };

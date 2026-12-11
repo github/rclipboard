@@ -2,4 +2,5 @@
 
 pub(crate) mod cf_html;
 pub(crate) mod dib;
+pub(crate) mod pixels;
 pub(crate) mod uri_list;

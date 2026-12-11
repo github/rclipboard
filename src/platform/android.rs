@@ -6,7 +6,7 @@ use jni::{Env, jni_sig, jni_str};
 
 use super::{Backend, Failure, Kind};
 use crate::error::{Error, ErrorKind, Result};
-use crate::{Options, Selection};
+use crate::{Image, Options, Selection};
 
 pub(crate) struct Android {
     vm: JavaVM,
@@ -184,6 +184,10 @@ impl Backend for Android {
             }
             Ok(Some(string(env, value)?.into_bytes()))
         })
+    }
+
+    fn get_image(&self) -> Result<Option<Image>> {
+        Err(unsupported(&Kind::Png))
     }
 
     fn set(&self, items: &[(Kind<'_>, &[u8])]) -> Result<()> {
