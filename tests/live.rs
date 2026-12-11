@@ -25,8 +25,8 @@ const RAW_NAMES: [&str; 2] = [
     "application/x-rclipboard-two",
 ];
 
-/// Android has no PNG or file data, and no raw writes. iOS has no file data.
-const HAS_PNG: bool = !cfg!(target_os = "android");
+/// Android has no images or file data, and no raw writes. iOS has no file data.
+const HAS_IMAGE: bool = !cfg!(target_os = "android");
 const HAS_FILES: bool = !cfg!(any(target_os = "android", target_os = "ios"));
 const HAS_RAW: bool = !cfg!(target_os = "android");
 
@@ -230,32 +230,93 @@ fn rtf_interoperates_with_macos_clipboard_tools() {
 }
 
 #[test]
-fn png_round_trip() {
+fn image_round_trip() {
     let Some((_guard, clipboard)) = live() else {
         return;
     };
-    let image = png(3, 2);
-    if !HAS_PNG {
-        assert_unsupported(clipboard.set_png(&image));
-        assert_unsupported(clipboard.get_png());
+    let png = png(3, 2);
+    if !HAS_IMAGE {
+        assert_unsupported(clipboard.set_image(&png));
+        assert_unsupported(clipboard.get_image());
         return;
     }
-    clipboard.set_png(&image).unwrap();
-    assert_eq!(clipboard.get_png().unwrap(), Some(image));
+    clipboard.set_image(&png).unwrap();
+    let image = clipboard.get_image().unwrap().unwrap();
+    assert_eq!((image.mime, image.data), ("image/png", png));
 }
 
 #[test]
-fn large_png_round_trip() {
+fn large_image_round_trip() {
     let Some((_guard, clipboard)) = live() else {
         return;
     };
-    if !HAS_PNG {
+    if !HAS_IMAGE {
         return;
     }
-    let image = png(2560, 2048);
-    assert!(image.len() >= 20_000_000, "{} bytes", image.len());
-    clipboard.set_png(&image).unwrap();
-    assert!(clipboard.get_png().unwrap() == Some(image));
+    let png = png(2560, 2048);
+    assert!(png.len() >= 20_000_000, "{} bytes", png.len());
+    clipboard.set_image(&png).unwrap();
+    let image = clipboard.get_image().unwrap().unwrap();
+    assert!(image.mime == "image/png" && image.data == png);
+}
+
+#[test]
+fn set_image_adds_native_formats() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    let native = if cfg!(windows) {
+        "CF_DIBV5"
+    } else if cfg!(target_os = "macos") {
+        "public.tiff"
+    } else {
+        return;
+    };
+    clipboard.set_text("unchanged").unwrap();
+    let error = clipboard.set_image(b"not a PNG").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(clipboard.get_text().unwrap().as_deref(), Some("unchanged"));
+
+    clipboard.set_image(&png(3, 2)).unwrap();
+    let formats = clipboard.formats().unwrap();
+    assert!(formats.iter().any(|format| format == native), "{formats:?}");
+}
+
+#[test]
+fn get_image_reads_other_formats() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    if UNIX_DESKTOP {
+        let jpeg = b"\xff\xd8 not decoded";
+        clipboard.set_raw(&[("image/jpg", jpeg)]).unwrap();
+        let image = clipboard.get_image().unwrap().unwrap();
+        assert_eq!(
+            (image.mime, image.data.as_slice()),
+            ("image/jpeg", &jpeg[..])
+        );
+
+        let png = png(1, 1);
+        clipboard
+            .set_raw(&[("image/gif", b"GIF89a"), ("image/png", &png)])
+            .unwrap();
+        let image = clipboard.get_image().unwrap().unwrap();
+        assert_eq!((image.mime, image.data), ("image/png", png));
+    } else if cfg!(windows) {
+        // An 8-bit DIB: the PNG converter takes only 24 and 32 bits.
+        let mut dib = vec![0; 40];
+        dib[0] = 40;
+        dib[4] = 1;
+        dib[8] = 1;
+        dib[12] = 1;
+        dib[14] = 8;
+        dib.extend([0; 256 * 4 + 4]);
+        clipboard.set_raw(&[("CF_DIB", &dib)]).unwrap();
+        let image = clipboard.get_image().unwrap().unwrap();
+        assert_eq!(image.mime, "image/bmp");
+        assert!(image.data.starts_with(b"BM"));
+        assert!(image.data[14..].starts_with(&dib));
+    }
 }
 
 #[test]
@@ -285,8 +346,8 @@ fn clear_removes_every_value() {
     }
     assert_eq!(clipboard.get_text().unwrap(), None);
     assert_eq!(clipboard.get_html().unwrap(), None);
-    if HAS_PNG {
-        assert_eq!(clipboard.get_png().unwrap(), None);
+    if HAS_IMAGE {
+        assert_eq!(clipboard.get_image().unwrap(), None);
     }
     if HAS_FILES {
         assert_eq!(clipboard.get_files().unwrap(), None);

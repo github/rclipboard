@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use super::wayland::Wayland;
 use super::x11::X11;
-use super::{Backend, Failure, Kind};
-use crate::Options;
+use super::{Backend, Failure, Kind, mime};
 use crate::codec::uri_list::to_gnome_copied_files;
 use crate::error::{Error, ErrorKind, Result};
+use crate::{Image, Options};
 
 pub(crate) fn new(options: &Options, failure: Failure) -> Result<Box<dyn Backend>> {
     let mut error = Error::new(
@@ -43,10 +43,37 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const TEXT: &str = "text/plain;charset=utf-8";
 pub(super) const HTML: &str = "text/html";
 pub(super) const RTF: [&str; 2] = ["text/rtf", "application/rtf"];
-pub(super) const PNG: &str = "image/png";
+pub(super) const PNG: &str = mime::PNG;
 pub(super) const URI_LIST: &str = "text/uri-list";
 pub(super) const GNOME_FILES: &str = "x-special/gnome-copied-files";
 const MARKER: &str = "x-kde-passwordManagerHint";
+
+/// Image formats in the order that `get_image` prefers, each with its MIME type.
+const IMAGES: [(&str, &str); 8] = [
+    (PNG, mime::PNG),
+    ("image/jpeg", mime::JPEG),
+    ("image/jpg", mime::JPEG),
+    ("image/webp", mime::WEBP),
+    ("image/gif", mime::GIF),
+    ("image/bmp", mime::BMP),
+    ("image/x-bmp", mime::BMP),
+    ("image/tiff", mime::TIFF),
+];
+
+/// The first image format that the selection offers.
+pub(super) fn get_image(backend: &dyn Backend) -> Result<Option<Image>> {
+    let offered = backend.formats()?;
+    for (name, mime) in IMAGES {
+        if !offered.iter().any(|offered| offered == name) {
+            continue;
+        }
+        // The owner can change after `formats`, so a missing format is skipped.
+        if let Some(data) = backend.get(Kind::Raw(name))? {
+            return Ok(Some(Image { mime, data }));
+        }
+    }
+    Ok(None)
+}
 
 /// Native formats, each with its bytes.
 pub(super) type Items<N> = Vec<(N, Arc<[u8]>)>;

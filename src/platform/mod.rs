@@ -2,8 +2,8 @@
 
 use std::sync::{Arc, OnceLock};
 
-use crate::Options;
 use crate::error::Result;
+use crate::{Image, Options};
 
 #[cfg(target_os = "android")]
 mod android;
@@ -60,13 +60,25 @@ pub(crate) type Failure = Arc<OnceLock<String>>;
 pub(crate) trait Backend: Send + Sync {
     fn formats(&self) -> Result<Vec<String>>;
     fn get(&self, kind: Kind<'_>) -> Result<Option<Vec<u8>>>;
+    fn get_image(&self) -> Result<Option<Image>>;
     /// Replaces the clipboard with these items. An empty slice clears it.
     fn set(&self, items: &[(Kind<'_>, &[u8])]) -> Result<()>;
 }
 
+/// The MIME types that an [`Image`] reports.
+#[allow(dead_code)] // Each platform uses a subset.
+pub(crate) mod mime {
+    pub(crate) const PNG: &str = "image/png";
+    pub(crate) const JPEG: &str = "image/jpeg";
+    pub(crate) const WEBP: &str = "image/webp";
+    pub(crate) const GIF: &str = "image/gif";
+    pub(crate) const BMP: &str = "image/bmp";
+    pub(crate) const TIFF: &str = "image/tiff";
+}
+
 /// The value kinds that a backend reads and writes. `Text` and `Html` are
-/// UTF-8, `Rtf` holds opaque bytes, `Files` is a CRLF-separated `text/uri-list`,
-/// and `Raw` is a native format, unchanged.
+/// UTF-8, `Rtf` holds opaque bytes, `Png` is a PNG image, `Files` is a
+/// CRLF-separated `text/uri-list`, and `Raw` is a native format, unchanged.
 pub(crate) enum Kind<'a> {
     Text,
     Html,

@@ -20,8 +20,8 @@ commands:
   set-html <html> <text>   copy HTML with a plain-text alternative
   get-rtf <file>           save the RTF bytes to a file
   set-rtf <file> <text>    copy RTF with a plain-text alternative
-  get-png <file>           save the image to a PNG file
-  set-png <file>           copy a PNG file
+  get-image <file>         save the image to a file and print its MIME type
+  set-image <file>         copy a PNG file
   get-files                print the file paths
   set-files <path>...      copy file paths
   formats                  print the native format names
@@ -62,11 +62,14 @@ fn run(mut args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             None => return Err("the clipboard has no RTF data".into()),
         },
         ["set-rtf", file, text] => clipboard.set_rtf(&fs::read(file)?, text)?,
-        ["get-png", file] => match clipboard.get_png()? {
-            Some(png) => fs::write(file, png)?,
+        ["get-image", file] => match clipboard.get_image()? {
+            Some(image) => {
+                fs::write(file, image.data)?;
+                println!("{}", image.mime);
+            }
             None => return Err("the clipboard has no image".into()),
         },
-        ["set-png", file] => clipboard.set_png(&fs::read(file)?)?,
+        ["set-image", file] => clipboard.set_image(&fs::read(file)?)?,
         ["get-files"] => {
             for file in clipboard.get_files()?.unwrap_or_default() {
                 println!("{}", file.display());

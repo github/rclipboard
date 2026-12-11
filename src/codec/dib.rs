@@ -1,11 +1,104 @@
-//! Windows `CF_DIB` and `CF_DIBV5` data to PNG.
+//! Windows `CF_DIB` and `CF_DIBV5` data to and from PNG, and DIB to BMP.
 
+use super::pixels::{Pixels, decode_png};
 use crate::error::{Error, ErrorKind, Result};
 
 const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
+const BI_ALPHABITFIELDS: u32 = 6;
 const INFO_HEADER: usize = 40;
 const V5_HEADER: usize = 124;
+const FILE_HEADER: usize = 14;
+/// `LCS_sRGB`, the `bV5CSType` for sRGB pixels.
+const LCS_SRGB: u32 = 0x7352_4742;
+/// `LCS_GM_IMAGES`, the `bV5Intent` for photographs and images.
+const LCS_GM_IMAGES: u32 = 4;
+
+/// A BMP file of a DIB: the 14-byte file header, then the DIB unchanged.
+/// Any bit depth or compression is kept, for a decoder to handle.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn to_bmp(dib: &[u8]) -> Result<Vec<u8>> {
+    let header_size = u32_at(dib, 0)? as usize;
+    if header_size < INFO_HEADER {
+        return Err(unsupported(format!("DIB header size {header_size}")));
+    }
+    let bit_count = u16_at(dib, 14)?;
+    let compression = u32_at(dib, 16)?;
+    let colors_used = u32_at(dib, 32)? as usize;
+    // An info header is followed by any color masks, then the color table.
+    let masks = match compression {
+        BI_BITFIELDS if header_size == INFO_HEADER => 12,
+        BI_ALPHABITFIELDS if header_size == INFO_HEADER => 16,
+        _ => 0,
+    };
+    let colors = match colors_used {
+        0 if bit_count <= 8 => 1 << bit_count,
+        colors => colors,
+    };
+    let offset = colors
+        .checked_mul(4)
+        .and_then(|table| (FILE_HEADER + header_size + masks).checked_add(table))
+        .filter(|&offset| offset <= FILE_HEADER + dib.len())
+        .ok_or_else(|| malformed("truncated DIB"))?;
+    let size = u32::try_from(FILE_HEADER + dib.len()).map_err(|_| malformed("DIB too large"))?;
+    let mut bmp = Vec::with_capacity(FILE_HEADER + dib.len());
+    bmp.extend(b"BM");
+    bmp.extend(size.to_le_bytes());
+    bmp.extend([0; 4]);
+    bmp.extend((offset as u32).to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Ok(bmp)
+}
+
+/// Converts a PNG into a bottom-up 32-bit `BITMAPV5HEADER` DIB with alpha.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn from_png(png: &[u8]) -> Result<Vec<u8>> {
+    let Pixels {
+        width,
+        height,
+        channels,
+        data: pixels,
+    } = decode_png(png)?;
+    let image_size = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .filter(|&size| {
+            u32::try_from(size).is_ok()
+                && i32::try_from(width).is_ok()
+                && i32::try_from(height).is_ok()
+        })
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "PNG too large for a DIB"))?;
+
+    let mut dib = vec![0; V5_HEADER];
+    let mut put = |at: usize, value: u32| dib[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    put(0, V5_HEADER as u32);
+    put(4, width as u32);
+    // A positive height stores the rows bottom-up, which every reader handles.
+    put(8, height as u32);
+    put(12, 1 | (32 << 16));
+    put(16, BI_BITFIELDS);
+    put(20, image_size as u32);
+    put(40, 0x00FF_0000);
+    put(44, 0x0000_FF00);
+    put(48, 0x0000_00FF);
+    put(52, 0xFF00_0000);
+    put(56, LCS_SRGB);
+    put(108, LCS_GM_IMAGES);
+    dib.reserve(image_size);
+    for row in pixels.chunks_exact(width * channels).rev() {
+        for pixel in row.chunks_exact(channels) {
+            let (rgb, alpha) = match *pixel {
+                [gray] => ([gray; 3], u8::MAX),
+                [gray, alpha] => ([gray; 3], alpha),
+                [red, green, blue] => ([red, green, blue], u8::MAX),
+                [red, green, blue, alpha] => ([red, green, blue], alpha),
+                _ => unreachable!("8-bit PNG output has one to four channels"),
+            };
+            dib.extend([rgb[2], rgb[1], rgb[0], alpha]);
+        }
+    }
+    Ok(dib)
+}
 
 /// Converts a 24-bit or 32-bit DIB (`BITMAPINFOHEADER` or `BITMAPV5HEADER`,
 /// then the pixels) into an RGBA PNG.
@@ -288,5 +381,87 @@ mod tests {
     fn other_layouts_are_unsupported() {
         let data = dib(INFO_HEADER, (1, 1), 8, BI_RGB, 0, &[], &[0; 4]);
         assert_eq!(to_png(&data).unwrap_err().kind(), ErrorKind::Unsupported);
+    }
+
+    fn encode(width: u32, height: u32, color: png::ColorType, pixels: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut encoder = png::Encoder::new(&mut data, width, height);
+        encoder.set_color(color);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(pixels).unwrap();
+        writer.finish().unwrap();
+        data
+    }
+
+    #[test]
+    fn from_png_round_trips_through_to_png() {
+        #[rustfmt::skip]
+        let rgba = [
+            1, 2, 3, 4,  5, 6, 7, 8,  9, 10, 11, 12,
+            13, 14, 15, 16,  17, 18, 19, 20,  21, 22, 23, 24,
+        ];
+        let dib = from_png(&encode(3, 2, png::ColorType::Rgba, &rgba)).unwrap();
+        assert_eq!(dib.len(), V5_HEADER + rgba.len());
+        assert_eq!(decode(&to_png(&dib).unwrap()), (3, 2, rgba.to_vec()));
+    }
+
+    #[test]
+    fn from_png_expands_gray_and_rgb() {
+        let gray = from_png(&encode(
+            2,
+            1,
+            png::ColorType::GrayscaleAlpha,
+            &[7, 8, 9, 10],
+        ))
+        .unwrap();
+        assert_eq!(
+            decode(&to_png(&gray).unwrap()),
+            (2, 1, vec![7, 7, 7, 8, 9, 9, 9, 10])
+        );
+        let rgb = from_png(&encode(1, 1, png::ColorType::Rgb, &[1, 2, 3])).unwrap();
+        assert_eq!(decode(&to_png(&rgb).unwrap()), (1, 1, vec![1, 2, 3, 255]));
+    }
+
+    #[test]
+    fn from_png_rejects_invalid_data() {
+        let error = from_png(b"not a png").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    fn file_header(bmp: &[u8]) -> (&[u8], u32, u32) {
+        let size = u32::from_le_bytes(bmp[2..6].try_into().unwrap());
+        let offset = u32::from_le_bytes(bmp[10..14].try_into().unwrap());
+        (&bmp[..2], size, offset)
+    }
+
+    #[test]
+    fn to_bmp_points_past_the_color_table() {
+        let data = dib(INFO_HEADER, (1, 1), 8, BI_RGB, 0, &[], &[0; 256 * 4 + 4]);
+        let bmp = to_bmp(&data).unwrap();
+        assert_eq!(
+            file_header(&bmp),
+            (&b"BM"[..], 14 + data.len() as u32, 14 + 40 + 1024)
+        );
+        assert_eq!(&bmp[14..], data);
+
+        let data = dib(INFO_HEADER, (1, 1), 4, BI_RGB, 3, &[], &[0; 4]);
+        assert_eq!(file_header(&to_bmp(&data).unwrap()).2, 14 + 40 + 12);
+    }
+
+    #[test]
+    fn to_bmp_skips_masks_after_an_info_header() {
+        let masks = [0xF800, 0x07E0, 0x001F];
+        let data = dib(INFO_HEADER, (1, 1), 16, BI_BITFIELDS, 0, &masks, &[0; 4]);
+        assert_eq!(file_header(&to_bmp(&data).unwrap()).2, 14 + 40 + 12);
+        let data = dib(V5_HEADER, (1, 1), 16, BI_BITFIELDS, 0, &masks, &[0; 4]);
+        assert_eq!(file_header(&to_bmp(&data).unwrap()).2, 14 + 124);
+    }
+
+    #[test]
+    fn to_bmp_rejects_truncated_dibs() {
+        let data = dib(INFO_HEADER, (1, 1), 8, BI_RGB, 0, &[], &[0; 4]);
+        assert_eq!(to_bmp(&data).unwrap_err().kind(), ErrorKind::Os);
+        assert_eq!(to_bmp(&data[..10]).unwrap_err().kind(), ErrorKind::Os);
     }
 }

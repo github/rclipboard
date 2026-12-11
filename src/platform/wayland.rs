@@ -28,11 +28,12 @@ use wayland_protocols_wlr::data_control::v1::client::{
 };
 
 use super::unix::{
-    HTML, Items, PNG, RTF, TEXT, TIMEOUT, URI_LIST, Waker, Wakeup, native_items, os, poll, waker,
+    HTML, Items, PNG, RTF, TEXT, TIMEOUT, URI_LIST, Waker, Wakeup, get_image, native_items, os,
+    poll, waker,
 };
 use super::{Backend, Failure, Kind};
 use crate::error::{Error, ErrorKind, Result};
-use crate::{Options, Selection};
+use crate::{Image, Options, Selection};
 
 const WRITERS: usize = 4;
 
@@ -221,6 +222,10 @@ impl Backend for Wayland {
             }
         }
         Ok(None)
+    }
+
+    fn get_image(&self) -> Result<Option<Image>> {
+        get_image(self)
     }
 
     fn set(&self, items: &[(Kind<'_>, &[u8])]) -> Result<()> {

@@ -29,6 +29,16 @@ pub struct Clipboard {
     failure: Failure,
 }
 
+/// An encoded image from [`Clipboard::get_image`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Image {
+    /// `image/png`, `image/jpeg`, `image/webp`, `image/gif`, `image/bmp` or `image/tiff`.
+    pub mime: &'static str,
+    /// The encoded bytes.
+    pub data: Vec<u8>,
+}
+
 /// Options for [`Clipboard::with_options`].
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -103,9 +113,13 @@ impl Clipboard {
         self.get(Kind::Rtf)
     }
 
-    /// The PNG image on the clipboard, or `None` if it has none.
-    pub fn get_png(&self) -> Result<Option<Vec<u8>>> {
-        self.get(Kind::Png)
+    /// The image on the clipboard, or `None` if it has none. PNG comes first.
+    /// Other formats come back as offered: JPEG, WebP, GIF, BMP or TIFF on
+    /// Linux and the BSDs, and JPEG, TIFF or GIF on iOS. Windows returns a
+    /// bitmap that it cannot convert to PNG as BMP. macOS converts TIFF to PNG.
+    /// Returns `Unsupported` on Android.
+    pub fn get_image(&self) -> Result<Option<Image>> {
+        self.backend()?.get_image()
     }
 
     /// The file paths on the clipboard, or `None` if it has none.
@@ -136,8 +150,10 @@ impl Clipboard {
         self.set(&[(Kind::Rtf, rtf), (Kind::Text, alt_text.as_bytes())])
     }
 
-    /// Replaces the clipboard with this PNG image.
-    pub fn set_png(&self, png: &[u8]) -> Result<()> {
+    /// Replaces the clipboard with this PNG image. Windows also writes
+    /// `CF_DIBV5` and macOS also writes TIFF, for apps that do not read PNG.
+    /// There, an invalid PNG gives `InvalidInput`. Returns `Unsupported` on Android.
+    pub fn set_image(&self, png: &[u8]) -> Result<()> {
         self.set(&[(Kind::Png, png)])
     }
 

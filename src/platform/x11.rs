@@ -23,12 +23,12 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
 
 use super::unix::{
-    GNOME_FILES, HTML, Items, PNG, RTF, TEXT, TIMEOUT, URI_LIST, Waker, Wakeup, native_items, os,
-    poll, waker,
+    GNOME_FILES, HTML, Items, PNG, RTF, TEXT, TIMEOUT, URI_LIST, Waker, Wakeup, get_image,
+    native_items, os, poll, waker,
 };
 use super::{Backend, Failure, Kind};
 use crate::error::{Error, ErrorKind, Result};
-use crate::{Options, Selection};
+use crate::{Image, Options, Selection};
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
@@ -178,6 +178,10 @@ impl Backend for X11 {
             }
         }
         Ok(None)
+    }
+
+    fn get_image(&self) -> Result<Option<Image>> {
+        get_image(self)
     }
 
     fn set(&self, items: &[(Kind<'_>, &[u8])]) -> Result<()> {
