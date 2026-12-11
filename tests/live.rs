@@ -275,6 +275,39 @@ fn files_round_trip() {
 }
 
 #[test]
+fn unix_reads_desktop_file_lists() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    if !UNIX_DESKTOP {
+        return;
+    }
+    let lists: [(&str, &[u8]); 3] = [
+        (
+            "x-special/gnome-copied-files",
+            b"copy\nfile:///a%20b\nfile:///c",
+        ),
+        (
+            "x-special/nautilus-clipboard",
+            b"x-special/nautilus-clipboard\ncut\nfile:///a%20b\nfile:///c\n",
+        ),
+        (
+            "application/x-kde4-urilist",
+            b"file:///a%20b\r\nfile:///c\r\n",
+        ),
+    ];
+    for (name, list) in lists {
+        clipboard.set_raw(&[(name, list)]).unwrap();
+        let files = clipboard.get_files().unwrap();
+        assert_eq!(
+            files,
+            Some(vec![PathBuf::from("/a b"), PathBuf::from("/c")]),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn clear_removes_every_value() {
     let Some((_guard, clipboard)) = live() else {
         return;

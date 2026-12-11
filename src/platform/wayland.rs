@@ -28,7 +28,7 @@ use wayland_protocols_wlr::data_control::v1::client::{
 };
 
 use super::unix::{
-    HTML, Items, PNG, RTF, TEXT, TIMEOUT, URI_LIST, Waker, Wakeup, native_items, os, poll, waker,
+    FILES, HTML, Items, PNG, RTF, TEXT, TIMEOUT, Waker, Wakeup, native_items, os, poll, waker,
 };
 use super::{Backend, Failure, Kind};
 use crate::error::{Error, ErrorKind, Result};
@@ -210,7 +210,7 @@ impl Backend for Wayland {
             Kind::Html => &[HTML],
             Kind::Rtf => &RTF,
             Kind::Png => &[PNG],
-            Kind::Files => &[URI_LIST],
+            Kind::Files => &FILES,
             // `formats()` can return a peer's name grown by U+FFFD replacements.
             Kind::Raw(name) if !fits(name) => return Ok(None),
             Kind::Raw(ref name) => std::slice::from_ref(name),
