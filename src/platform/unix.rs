@@ -60,11 +60,12 @@ const IMAGES: [(&str, &str); 8] = [
     ("image/tiff", mime::TIFF),
 ];
 
-/// The first image format that the selection offers.
+/// The first image format that the selection offers. If the owner does not
+/// list its formats, each format is requested directly.
 pub(super) fn get_image(backend: &dyn Backend) -> Result<Option<Image>> {
     let offered = backend.formats()?;
     for (name, mime) in IMAGES {
-        if !offered.iter().any(|offered| offered == name) {
+        if !offered.is_empty() && !offered.iter().any(|offered| offered == name) {
             continue;
         }
         // The owner can change after `formats`, so a missing format is skipped.

@@ -32,7 +32,8 @@ pub(crate) fn to_bmp(dib: &[u8]) -> Result<Vec<u8>> {
         _ => 0,
     };
     let colors = match colors_used {
-        0 if bit_count <= 8 => 1 << bit_count,
+        // `BI_JPEG` and `BI_PNG` have a bit count of 0 and no color table.
+        0 if (1..=8).contains(&bit_count) => 1 << bit_count,
         colors => colors,
     };
     let offset = colors
@@ -447,6 +448,10 @@ mod tests {
 
         let data = dib(INFO_HEADER, (1, 1), 4, BI_RGB, 3, &[], &[0; 4]);
         assert_eq!(file_header(&to_bmp(&data).unwrap()).2, 14 + 40 + 12);
+
+        // A `BI_PNG` DIB, with a bit count of 0, has no color table.
+        let data = dib(INFO_HEADER, (1, 1), 0, 5, 0, &[], b"\x89PNG");
+        assert_eq!(file_header(&to_bmp(&data).unwrap()).2, 14 + 40);
     }
 
     #[test]
