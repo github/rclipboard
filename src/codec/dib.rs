@@ -36,9 +36,11 @@ pub(crate) fn to_bmp(dib: &[u8]) -> Result<Vec<u8>> {
         0 if (1..=8).contains(&bit_count) => 1 << bit_count,
         colors => colors,
     };
+    // `header_size` comes from the clipboard, so a 32-bit `usize` can overflow.
     let offset = colors
         .checked_mul(4)
-        .and_then(|table| (FILE_HEADER + header_size + masks).checked_add(table))
+        .and_then(|table| table.checked_add(header_size))
+        .and_then(|offset| offset.checked_add(FILE_HEADER + masks))
         .filter(|&offset| offset <= FILE_HEADER + dib.len())
         .ok_or_else(|| malformed("truncated DIB"))?;
     let size = u32::try_from(FILE_HEADER + dib.len()).map_err(|_| malformed("DIB too large"))?;

@@ -68,20 +68,17 @@ const IMAGES: [(&str, &str); 8] = [
     ("image/tiff", mime::TIFF),
 ];
 
-/// The first image format that the selection offers. If the owner does not
-/// list its formats, each format is requested directly.
-pub(super) fn get_image(backend: &dyn Backend) -> Result<Option<Image>> {
-    let offered = backend.formats()?;
-    for (name, mime) in IMAGES {
-        if !offered.is_empty() && !offered.iter().any(|offered| offered == name) {
-            continue;
-        }
-        // The owner can change after `formats`, so a missing format is skipped.
-        if let Some(data) = backend.get(Kind::Raw(name))? {
-            return Ok(Some(Image { mime, data }));
-        }
+/// The image formats, in order, for a backend's `get_first`.
+pub(super) fn image_names() -> [&'static str; IMAGES.len()] {
+    IMAGES.map(|(name, _)| name)
+}
+
+/// The image that `get_first(&image_names())` found.
+pub(super) fn image((index, data): (usize, Vec<u8>)) -> Image {
+    Image {
+        mime: IMAGES[index].1,
+        data,
     }
-    Ok(None)
 }
 
 /// Native formats, each with its bytes.

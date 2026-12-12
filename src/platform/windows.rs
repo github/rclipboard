@@ -129,20 +129,23 @@ impl Backend for Windows {
     }
 
     fn get_image(&self) -> Result<Option<Image>> {
-        if let Some(png) = self.get(Kind::Png)? {
-            return Ok(Some(Image {
-                mime: mime::PNG,
-                data: png,
-            }));
-        }
+        // One open clipboard for every format, so that all come from one owner.
+        // The DIBs are converted after it closes.
+        let dibs = {
+            let _open = Open::new(ptr::null_mut())?;
+            if let Some(png) = copy(self.png)? {
+                return Ok(Some(Image {
+                    mime: mime::PNG,
+                    data: data::trim_png(&png).to_vec(),
+                }));
+            }
+            [copy(CF_DIBV5 as u32)?, copy(CF_DIB as u32)?]
+        };
         // If the PNG converter supports neither DIB layout, return the DIB as
         // BMP. CF_DIB, read last, wins there: Windows makes it from CF_DIBV5,
         // and decoders handle its short header best.
         let (mut bitmap, mut error) = (None, None);
-        for id in [CF_DIBV5 as u32, CF_DIB as u32] {
-            let Some(dib) = read_one(id)? else {
-                continue;
-            };
+        for dib in dibs.into_iter().flatten() {
             match dib::to_png(&dib) {
                 Ok(png) => {
                     return Ok(Some(Image {
@@ -287,23 +290,31 @@ fn read_one(id: u32) -> Result<Option<Vec<u8>>> {
 fn read_first(ids: &[u32]) -> Result<Option<(u32, Vec<u8>)>> {
     let _open = Open::new(ptr::null_mut())?;
     for &id in ids {
-        // SAFETY: the clipboard is open, and `ids` has no GDI handle formats.
-        let handle = unsafe { GetClipboardData(id) };
-        if handle.is_null() {
-            continue;
+        if let Some(block) = copy(id)? {
+            return Ok(Some((id, block)));
         }
-        // SAFETY: `handle` is an `HGLOBAL` that the clipboard owns while it is open.
-        let (size, memory) = unsafe { (GlobalSize(handle), GlobalLock(handle)) };
-        if memory.is_null() {
-            return Err(os_error("GlobalLock"));
-        }
-        // SAFETY: a locked block has at least `GlobalSize` readable bytes.
-        let block = unsafe { std::slice::from_raw_parts(memory.cast::<u8>(), size) }.to_vec();
-        // SAFETY: the block is locked.
-        unsafe { GlobalUnlock(handle) };
-        return Ok(Some((id, block)));
     }
     Ok(None)
+}
+
+/// A copy of the memory block of one format. The caller holds the clipboard
+/// open, and `id` is not a GDI handle format.
+fn copy(id: u32) -> Result<Option<Vec<u8>>> {
+    // SAFETY: the clipboard is open, and `id` is not a GDI handle format.
+    let handle = unsafe { GetClipboardData(id) };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: `handle` is an `HGLOBAL` that the clipboard owns while it is open.
+    let (size, memory) = unsafe { (GlobalSize(handle), GlobalLock(handle)) };
+    if memory.is_null() {
+        return Err(os_error("GlobalLock"));
+    }
+    // SAFETY: a locked block has at least `GlobalSize` readable bytes.
+    let block = unsafe { std::slice::from_raw_parts(memory.cast::<u8>(), size) }.to_vec();
+    // SAFETY: the block is locked.
+    unsafe { GlobalUnlock(handle) };
+    Ok(Some(block))
 }
 
 /// Puts a copy of `block` on the open clipboard.

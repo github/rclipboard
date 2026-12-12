@@ -28,8 +28,8 @@ use wayland_protocols_wlr::data_control::v1::client::{
 };
 
 use super::unix::{
-    FILES, HTML, Items, PNG, RTF, TEXT, TIMEOUT, Waker, Wakeup, get_image, native_items, os, poll,
-    waker,
+    FILES, HTML, Items, PNG, RTF, TEXT, TIMEOUT, Waker, Wakeup, image, image_names, native_items,
+    os, poll, waker,
 };
 use super::{Backend, Failure, Kind};
 use crate::error::{Error, ErrorKind, Result};
@@ -192,6 +192,17 @@ impl Wayland {
         result.recv().map_err(|_| self.stopped())
     }
 
+    /// The index and bytes of the first of `mimes` in the current offer.
+    /// Each name is checked against the offer at the time of its request.
+    fn get_first(&self, mimes: &[&str]) -> Result<Option<(usize, Vec<u8>)>> {
+        for (index, &mime) in mimes.iter().enumerate() {
+            if let Some(pipe) = self.request(|reply| Command::Get(mime.to_owned(), reply))?? {
+                return read_all(pipe).map(|data| Some((index, data)));
+            }
+        }
+        Ok(None)
+    }
+
     fn stopped(&self) -> Error {
         os(self
             .failure
@@ -216,16 +227,11 @@ impl Backend for Wayland {
             Kind::Raw(name) if !fits(name) => return Ok(None),
             Kind::Raw(ref name) => std::slice::from_ref(name),
         };
-        for &mime in mimes {
-            if let Some(pipe) = self.request(|reply| Command::Get(mime.to_owned(), reply))?? {
-                return read_all(pipe).map(Some);
-            }
-        }
-        Ok(None)
+        Ok(self.get_first(mimes)?.map(|(_, data)| data))
     }
 
     fn get_image(&self) -> Result<Option<Image>> {
-        get_image(self)
+        Ok(self.get_first(&image_names())?.map(image))
     }
 
     fn set(&self, items: &[(Kind<'_>, &[u8])]) -> Result<()> {
