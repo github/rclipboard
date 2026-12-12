@@ -23,11 +23,12 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
 
 use super::unix::{
-    FILES, HTML, Items, PNG, RTF, TEXT, TIMEOUT, Waker, Wakeup, native_items, os, poll, waker,
+    FILES, HTML, Items, PNG, RTF, TEXT, TIMEOUT, Waker, Wakeup, image, image_names, native_items,
+    os, poll, waker,
 };
 use super::{Backend, Failure, Kind};
 use crate::error::{Error, ErrorKind, Result};
-use crate::{Options, Selection};
+use crate::{Image, Options, Selection};
 
 x11rb::atom_manager! {
     Atoms: AtomsCookie {
@@ -75,6 +76,22 @@ enum Command {
 }
 
 impl X11 {
+    /// The index, type, and bytes of the first of `names` that the owner
+    /// gives. If the owner does not answer `TARGETS`, each name is requested.
+    fn get_first(&self, names: &[&str]) -> Result<Option<(usize, Atom, Vec<u8>)>> {
+        let reader = Reader::open(self.selection)?;
+        let mut targets: Vec<_> = reader.intern(names)?.into_iter().enumerate().collect();
+        if let Some(offered) = reader.targets()? {
+            targets.retain(|(_, target)| offered.contains(target));
+        }
+        for (index, target) in targets {
+            if let Some((kind, data)) = reader.convert(target)? {
+                return Ok(Some((index, kind, data)));
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn new(options: &Options, failure: Failure) -> Result<X11> {
         let (conn, screen) = connect().map_err(|e| Error::new(ErrorKind::NoBackend, e))?;
         let atoms = Atoms::new(&conn).map_err(os)?.reply().map_err(os)?;
@@ -144,8 +161,6 @@ impl Backend for X11 {
     }
 
     fn get(&self, kind: Kind<'_>) -> Result<Option<Vec<u8>>> {
-        let reader = Reader::open(self.selection)?;
-        let latin1 = matches!(kind, Kind::Text);
         let names: &[&str] = match kind {
             Kind::Text => &["UTF8_STRING", TEXT, "STRING", "TEXT"],
             Kind::Html => &[HTML],
@@ -154,29 +169,30 @@ impl Backend for X11 {
             Kind::Files => &FILES,
             Kind::Raw(name) => {
                 check_name(name)?;
+                let reader = Reader::open(self.selection)?;
                 let target = reader.intern(&[name])?[0];
                 return Ok(reader.convert(target)?.map(|(_, data)| data));
             }
         };
-        let mut targets = reader.intern(names)?;
-        if let Some(offered) = reader.targets()? {
-            targets.retain(|target| offered.contains(target));
-        }
-        for target in targets {
-            if let Some((kind_atom, data)) = reader.convert(target)? {
-                return Ok(Some(
-                    if latin1 && kind_atom == u32::from(AtomEnum::STRING) {
-                        data.iter()
-                            .map(|&byte| char::from(byte))
-                            .collect::<String>()
-                            .into_bytes()
-                    } else {
-                        data
-                    },
-                ));
-            }
-        }
-        Ok(None)
+        let Some((_, kind_atom, data)) = self.get_first(names)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            if matches!(kind, Kind::Text) && kind_atom == u32::from(AtomEnum::STRING) {
+                data.iter()
+                    .map(|&byte| char::from(byte))
+                    .collect::<String>()
+                    .into_bytes()
+            } else {
+                data
+            },
+        ))
+    }
+
+    fn get_image(&self) -> Result<Option<Image>> {
+        Ok(self
+            .get_first(&image_names())?
+            .map(|(index, _, data)| image((index, data))))
     }
 
     fn set(&self, items: &[(Kind<'_>, &[u8])]) -> Result<()> {

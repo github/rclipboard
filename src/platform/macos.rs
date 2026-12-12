@@ -11,9 +11,10 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSString, NSURL};
 
-use super::{Backend, Failure, Kind, apple};
-use crate::Options;
+use super::{Backend, Failure, Kind, apple, mime};
+use crate::codec::pixels::decode_png;
 use crate::error::{Error, ErrorKind, Result};
+use crate::{Image, Options};
 
 const CONCEALED: &str = "org.nspasteboard.ConcealedType";
 
@@ -51,6 +52,33 @@ impl Backend for Macos {
                     .dataForType(&native_type(&kind))
                     .map(|data| data.to_vec()),
             })
+        })
+    }
+
+    fn get_image(&self) -> Result<Option<Image>> {
+        apple::locked(|| {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            let gif = NSString::from_str("com.compuserve.gif");
+            // AppKit can synthesize TIFF from GIF. Only explicitly offered
+            // PNG or TIFF should take priority over the original GIF.
+            if let Some(data) = pasteboard.dataForType(&gif)
+                && !pasteboard.pasteboardItems().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        let types = item.types();
+                        types.containsObject(unsafe { NSPasteboardTypePNG })
+                            || types.containsObject(unsafe { NSPasteboardTypeTIFF })
+                    })
+                })
+            {
+                return Ok(Some(Image {
+                    mime: mime::GIF,
+                    data: data.to_vec(),
+                }));
+            }
+            Ok(png(&pasteboard)?.map(|data| Image {
+                mime: mime::PNG,
+                data,
+            }))
         })
     }
 
@@ -114,6 +142,16 @@ fn item(items: &[(Kind<'_>, &[u8])], concealed: bool) -> Result<Retained<NSPaste
     for (kind, bytes) in items.iter().chain(marker.as_ref()) {
         let written = match kind {
             Kind::Text => item.setString_forType(&apple::ns_string(bytes), &native_type(kind)),
+            // TIFF too, for apps that do not read PNG. The png crate checks
+            // the data first, because AppKit can log about invalid images.
+            Kind::Png => {
+                decode_png(bytes)?;
+                let tiff = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(bytes))
+                    .and_then(|image| image.TIFFRepresentation())
+                    .ok_or_else(|| apple::os("cannot convert the PNG image to TIFF"))?;
+                item.setData_forType(&NSData::with_bytes(bytes), &native_type(kind))
+                    && item.setData_forType(&tiff, unsafe { NSPasteboardTypeTIFF })
+            }
             _ => item.setData_forType(&NSData::with_bytes(bytes), &native_type(kind)),
         };
         if !written {

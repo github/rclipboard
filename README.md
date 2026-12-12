@@ -9,7 +9,7 @@ iOS, Android, Linux, and BSDs.
 
 ## Features
 
-Text, HTML, RTF, PNG, file paths, and native formats. Supports platform
+Text, HTML, RTF, images, file paths, and native formats. Supports platform
 selections and sensitive-content hints.
 
 ## Install

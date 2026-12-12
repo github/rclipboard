@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use super::wayland::Wayland;
 use super::x11::X11;
-use super::{Backend, Failure, Kind};
-use crate::Options;
+use super::{Backend, Failure, Kind, mime};
 use crate::codec::uri_list::to_gnome_copied_files;
 use crate::error::{Error, ErrorKind, Result};
+use crate::{Image, Options};
 
 pub(crate) fn new(options: &Options, failure: Failure) -> Result<Box<dyn Backend>> {
     let mut error = Error::new(
@@ -43,7 +43,7 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const TEXT: &str = "text/plain;charset=utf-8";
 pub(super) const HTML: &str = "text/html";
 pub(super) const RTF: [&str; 2] = ["text/rtf", "application/rtf"];
-pub(super) const PNG: &str = "image/png";
+pub(super) const PNG: &str = mime::PNG;
 pub(super) const URI_LIST: &str = "text/uri-list";
 pub(super) const GNOME_FILES: &str = "x-special/gnome-copied-files";
 /// File list formats in the order that `get_files` prefers. KDE puts local
@@ -55,6 +55,31 @@ pub(super) const FILES: [&str; 4] = [
     "application/x-kde4-urilist",
 ];
 const MARKER: &str = "x-kde-passwordManagerHint";
+
+/// Image formats in the order that `get_image` prefers, each with its MIME type.
+const IMAGES: [(&str, &str); 8] = [
+    (PNG, mime::PNG),
+    ("image/jpeg", mime::JPEG),
+    ("image/jpg", mime::JPEG),
+    ("image/webp", mime::WEBP),
+    ("image/gif", mime::GIF),
+    ("image/bmp", mime::BMP),
+    ("image/x-bmp", mime::BMP),
+    ("image/tiff", mime::TIFF),
+];
+
+/// The image formats, in order, for a backend's `get_first`.
+pub(super) fn image_names() -> [&'static str; IMAGES.len()] {
+    IMAGES.map(|(name, _)| name)
+}
+
+/// The image that `get_first(&image_names())` found.
+pub(super) fn image((index, data): (usize, Vec<u8>)) -> Image {
+    Image {
+        mime: IMAGES[index].1,
+        data,
+    }
+}
 
 /// Native formats, each with its bytes.
 pub(super) type Items<N> = Vec<(N, Arc<[u8]>)>;

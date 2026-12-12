@@ -5,9 +5,17 @@ use objc2::runtime::AnyObject;
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSMutableDictionary, NSNumber, NSString};
 use objc2_ui_kit::{UIPasteboard, UIPasteboardOptionLocalOnly};
 
-use super::{Backend, Failure, Kind, apple};
-use crate::Options;
+use super::{Backend, Failure, Kind, apple, mime};
 use crate::error::{Error, ErrorKind, Result};
+use crate::{Image, Options};
+
+/// Image types in the order that `get_image` prefers, each with its MIME type.
+const IMAGES: [(&str, &str); 4] = [
+    ("public.png", mime::PNG),
+    ("public.jpeg", mime::JPEG),
+    ("public.tiff", mime::TIFF),
+    ("com.compuserve.gif", mime::GIF),
+];
 
 pub(crate) struct Ios {
     sensitive: bool,
@@ -42,6 +50,15 @@ impl Backend for Ios {
                     .map(|data| data.to_vec()),
             })
         })
+    }
+
+    fn get_image(&self) -> Result<Option<Image>> {
+        for (name, mime) in IMAGES {
+            if let Some(data) = self.get(Kind::Raw(name))? {
+                return Ok(Some(Image { mime, data }));
+            }
+        }
+        Ok(None)
     }
 
     fn set(&self, items: &[(Kind<'_>, &[u8])]) -> Result<()> {

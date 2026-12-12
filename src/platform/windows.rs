@@ -22,10 +22,10 @@ use windows_sys::Win32::System::Ole::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
 
-use super::{Backend, Failure, Kind};
+use super::{Backend, Failure, Kind, mime};
 use crate::codec::{cf_html, dib};
 use crate::error::{Error, ErrorKind, Result};
-use crate::{Options, Selection};
+use crate::{Image, Options, Selection};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_millis(10);
@@ -97,14 +97,6 @@ impl Windows {
             marker: register(MARKER)?,
         })
     }
-
-    fn get_png(&self) -> Result<Option<Vec<u8>>> {
-        match read_first(&[self.png, CF_DIBV5 as u32, CF_DIB as u32])? {
-            None => Ok(None),
-            Some((id, png)) if id == self.png => Ok(Some(data::trim_png(&png).to_vec())),
-            Some((_, dib)) => dib::to_png(&dib).map(Some),
-        }
-    }
 }
 
 impl Backend for Windows {
@@ -127,7 +119,7 @@ impl Backend for Windows {
             Kind::Text => Ok(read_one(CF_UNICODETEXT as u32)?.map(|text| data::decode_text(&text))),
             Kind::Html => Ok(read_one(self.html)?.map(|html| cf_html::decode(&html).into_bytes())),
             Kind::Rtf => read_one(self.rtf),
-            Kind::Png => self.get_png(),
+            Kind::Png => Ok(read_one(self.png)?.map(|png| data::trim_png(&png).to_vec())),
             Kind::Files => match read_one(CF_HDROP as u32)? {
                 Some(drop) => Ok(data::uri_list(&data::dropfiles_paths(&drop, ansi_to_wide)?)),
                 None => Ok(None),
@@ -136,8 +128,24 @@ impl Backend for Windows {
         }
     }
 
+    fn get_image(&self) -> Result<Option<Image>> {
+        // One open clipboard for every format, so that all come from one owner.
+        // The DIBs are converted after it closes.
+        let dibs = {
+            let _open = Open::new(ptr::null_mut())?;
+            if let Some(png) = copy(self.png)? {
+                return Ok(Some(Image {
+                    mime: mime::PNG,
+                    data: data::trim_png(&png).to_vec(),
+                }));
+            }
+            [copy(CF_DIBV5 as u32)?, copy(CF_DIB as u32)?]
+        };
+        dib::to_image(dibs.into_iter().flatten())
+    }
+
     fn set(&self, items: &[(Kind<'_>, &[u8])]) -> Result<()> {
-        let mut blocks: Vec<(u32, Cow<'_, [u8]>)> = Vec::with_capacity(items.len() + 1);
+        let mut blocks: Vec<(u32, Cow<'_, [u8]>)> = Vec::with_capacity(items.len() + 2);
         for (kind, bytes) in items {
             let block = match kind {
                 Kind::Text => (CF_UNICODETEXT as u32, data::encode_text(bytes)?.into()),
@@ -152,7 +160,11 @@ impl Backend for Windows {
                     rtf.push(0);
                     (self.rtf, Cow::Owned(rtf))
                 }
-                Kind::Png => (self.png, Cow::Borrowed(*bytes)),
+                Kind::Png => {
+                    // PNG first: readers take the first format that they know.
+                    blocks.push((self.png, Cow::Borrowed(*bytes)));
+                    (CF_DIBV5 as u32, dib::from_png(bytes)?.into())
+                }
                 Kind::Files => (CF_HDROP as u32, data::encode_dropfiles(bytes)?.into()),
                 Kind::Raw(name) => (raw_id(name)?, Cow::Borrowed(*bytes)),
             };
@@ -253,23 +265,31 @@ fn read_one(id: u32) -> Result<Option<Vec<u8>>> {
 fn read_first(ids: &[u32]) -> Result<Option<(u32, Vec<u8>)>> {
     let _open = Open::new(ptr::null_mut())?;
     for &id in ids {
-        // SAFETY: the clipboard is open, and `ids` has no GDI handle formats.
-        let handle = unsafe { GetClipboardData(id) };
-        if handle.is_null() {
-            continue;
+        if let Some(block) = copy(id)? {
+            return Ok(Some((id, block)));
         }
-        // SAFETY: `handle` is an `HGLOBAL` that the clipboard owns while it is open.
-        let (size, memory) = unsafe { (GlobalSize(handle), GlobalLock(handle)) };
-        if memory.is_null() {
-            return Err(os_error("GlobalLock"));
-        }
-        // SAFETY: a locked block has at least `GlobalSize` readable bytes.
-        let block = unsafe { std::slice::from_raw_parts(memory.cast::<u8>(), size) }.to_vec();
-        // SAFETY: the block is locked.
-        unsafe { GlobalUnlock(handle) };
-        return Ok(Some((id, block)));
     }
     Ok(None)
+}
+
+/// A copy of the memory block of one format. The caller holds the clipboard
+/// open, and `id` is not a GDI handle format.
+fn copy(id: u32) -> Result<Option<Vec<u8>>> {
+    // SAFETY: the clipboard is open, and `id` is not a GDI handle format.
+    let handle = unsafe { GetClipboardData(id) };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: `handle` is an `HGLOBAL` that the clipboard owns while it is open.
+    let (size, memory) = unsafe { (GlobalSize(handle), GlobalLock(handle)) };
+    if memory.is_null() {
+        return Err(os_error("GlobalLock"));
+    }
+    // SAFETY: a locked block has at least `GlobalSize` readable bytes.
+    let block = unsafe { std::slice::from_raw_parts(memory.cast::<u8>(), size) }.to_vec();
+    // SAFETY: the block is locked.
+    unsafe { GlobalUnlock(handle) };
+    Ok(Some(block))
 }
 
 /// Puts a copy of `block` on the open clipboard.
