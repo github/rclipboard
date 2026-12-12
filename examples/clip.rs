@@ -3,6 +3,14 @@
 //! ```text
 //! cargo run --example clip -- [--primary | --secondary] [--sensitive] <command>
 //! ```
+//!
+//! On macOS, copy a GIF as a native format and save it without conversion:
+//!
+//! ```sh
+//! cargo run --example clip -- set-raw com.compuserve.gif source.gif
+//! cargo run --example clip -- get-image copy.gif
+//! # Prints image/gif
+//! ```
 
 use std::io::Write;
 use std::path::PathBuf;

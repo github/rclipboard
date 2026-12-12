@@ -116,7 +116,9 @@ impl Clipboard {
     /// The image on the clipboard, or `None` if it has none. PNG comes first.
     /// Other formats come back as offered: JPEG, WebP, GIF, BMP or TIFF on
     /// Linux and the BSDs, and JPEG, TIFF or GIF on iOS. Windows returns a
-    /// bitmap that it cannot convert to PNG as BMP. macOS converts TIFF to PNG.
+    /// bitmap that it cannot convert to PNG as BMP. macOS reads GIF as offered
+    /// when the clipboard does not explicitly offer PNG or TIFF. It converts
+    /// explicitly offered TIFF to PNG.
     /// Returns `Unsupported` on Android.
     pub fn get_image(&self) -> Result<Option<Image>> {
         self.backend()?.get_image()

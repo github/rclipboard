@@ -302,6 +302,31 @@ fn get_image_reads_other_formats() {
             .unwrap();
         let image = clipboard.get_image().unwrap().unwrap();
         assert_eq!((image.mime, image.data), ("image/png", png));
+    } else if cfg!(target_os = "macos") {
+        // Two 1x1 frames: black, then white.
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\
+                    !\xf9\x04\x00\x0a\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\
+                    !\xf9\x04\x00\x0a\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00;";
+        clipboard.set_raw(&[("com.compuserve.gif", gif)]).unwrap();
+        let image = clipboard.get_image().unwrap();
+        assert_eq!(
+            image
+                .as_ref()
+                .map(|image| (image.mime, image.data.as_slice())),
+            Some(("image/gif", gif.as_slice()))
+        );
+
+        clipboard.set_image(&png(3, 2)).unwrap();
+        let tiff = clipboard.get_raw("public.tiff").unwrap().unwrap();
+        clipboard
+            .set_raw(&[("com.compuserve.gif", gif), ("public.tiff", &tiff)])
+            .unwrap();
+        let image = clipboard.get_image().unwrap().unwrap();
+        assert_eq!(image.mime, "image/png");
+        let reader = png::Decoder::new(std::io::Cursor::new(image.data))
+            .read_info()
+            .unwrap();
+        assert_eq!((reader.info().width, reader.info().height), (3, 2));
     } else if cfg!(windows) {
         // An 8-bit DIB: the PNG converter takes only 24 and 32 bits.
         let mut dib = vec![0; 40];

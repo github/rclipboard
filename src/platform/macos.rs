@@ -56,10 +56,30 @@ impl Backend for Macos {
     }
 
     fn get_image(&self) -> Result<Option<Image>> {
-        Ok(self.get(Kind::Png)?.map(|png| Image {
-            mime: mime::PNG,
-            data: png,
-        }))
+        apple::locked(|| {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            let gif = NSString::from_str("com.compuserve.gif");
+            // AppKit can synthesize TIFF from GIF. Only explicitly offered
+            // PNG or TIFF should take priority over the original GIF.
+            if let Some(data) = pasteboard.dataForType(&gif)
+                && !pasteboard.pasteboardItems().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        let types = item.types();
+                        types.containsObject(unsafe { NSPasteboardTypePNG })
+                            || types.containsObject(unsafe { NSPasteboardTypeTIFF })
+                    })
+                })
+            {
+                return Ok(Some(Image {
+                    mime: mime::GIF,
+                    data: data.to_vec(),
+                }));
+            }
+            Ok(png(&pasteboard)?.map(|data| Image {
+                mime: mime::PNG,
+                data,
+            }))
+        })
     }
 
     fn set(&self, items: &[(Kind<'_>, &[u8])]) -> Result<()> {
