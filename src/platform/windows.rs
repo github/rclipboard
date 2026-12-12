@@ -141,32 +141,7 @@ impl Backend for Windows {
             }
             [copy(CF_DIBV5 as u32)?, copy(CF_DIB as u32)?]
         };
-        // If the PNG converter supports neither DIB layout, return the DIB as
-        // BMP. CF_DIB, read last, wins there: Windows makes it from CF_DIBV5,
-        // and decoders handle its short header best.
-        let (mut bitmap, mut error) = (None, None);
-        for dib in dibs.into_iter().flatten() {
-            match dib::to_png(&dib) {
-                Ok(png) => {
-                    return Ok(Some(Image {
-                        mime: mime::PNG,
-                        data: png,
-                    }));
-                }
-                Err(e) if e.kind() == ErrorKind::Unsupported => bitmap = Some(dib),
-                Err(e) => {
-                    error.get_or_insert(e);
-                }
-            }
-        }
-        match (bitmap, error) {
-            (Some(dib), _) => Ok(Some(Image {
-                mime: mime::BMP,
-                data: dib::to_bmp(&dib)?,
-            })),
-            (None, Some(error)) => Err(error),
-            (None, None) => Ok(None),
-        }
+        dib::to_image(dibs.into_iter().flatten())
     }
 
     fn set(&self, items: &[(Kind<'_>, &[u8])]) -> Result<()> {

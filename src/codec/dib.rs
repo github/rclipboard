@@ -1,7 +1,9 @@
 //! Windows `CF_DIB` and `CF_DIBV5` data to and from PNG, and DIB to BMP.
 
 use super::pixels::{Pixels, decode_png};
+use crate::Image;
 use crate::error::{Error, ErrorKind, Result};
+use crate::platform::mime;
 
 const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
@@ -13,6 +15,42 @@ const FILE_HEADER: usize = 14;
 const LCS_SRGB: u32 = 0x7352_4742;
 /// `LCS_GM_IMAGES`, the `bV5Intent` for photographs and images.
 const LCS_GM_IMAGES: u32 = 4;
+
+/// The image in these DIBs: the first that converts to PNG, else the last
+/// that converts to BMP. Windows makes `CF_DIB` from `CF_DIBV5`, and decoders
+/// handle its short header best, so the caller passes `CF_DIB` last.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn to_image(dibs: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Image>> {
+    let (mut bitmap, mut error) = (None, None);
+    for dib in dibs {
+        match to_png(&dib) {
+            Ok(png) => {
+                return Ok(Some(Image {
+                    mime: mime::PNG,
+                    data: png,
+                }));
+            }
+            // Keep an earlier bitmap if this one is also malformed as BMP.
+            Err(e) if e.kind() == ErrorKind::Unsupported => match to_bmp(&dib) {
+                Ok(bmp) => bitmap = Some(bmp),
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            },
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+    }
+    match (bitmap, error) {
+        (Some(bmp), _) => Ok(Some(Image {
+            mime: mime::BMP,
+            data: bmp,
+        })),
+        (None, Some(error)) => Err(error),
+        (None, None) => Ok(None),
+    }
+}
 
 /// A BMP file of a DIB: the 14-byte file header, then the DIB unchanged.
 /// Any bit depth or compression is kept, for a decoder to handle.
@@ -470,5 +508,22 @@ mod tests {
         let data = dib(INFO_HEADER, (1, 1), 8, BI_RGB, 0, &[], &[0; 4]);
         assert_eq!(to_bmp(&data).unwrap_err().kind(), ErrorKind::Os);
         assert_eq!(to_bmp(&data[..10]).unwrap_err().kind(), ErrorKind::Os);
+    }
+
+    #[test]
+    fn to_image_keeps_a_bitmap_when_a_later_one_is_malformed() {
+        let masks = [0xF800, 0x07E0, 0x001F];
+        let v5 = dib(V5_HEADER, (1, 1), 16, BI_BITFIELDS, 0, &masks, &[0; 4]);
+        // 8 bits with no color table: unsupported as PNG, truncated as BMP.
+        let truncated = dib(INFO_HEADER, (1, 1), 8, BI_RGB, 0, &[], &[0; 4]);
+        let image = to_image([v5.clone(), truncated.clone()]).unwrap().unwrap();
+        assert_eq!((image.mime, &image.data[14..]), (mime::BMP, &v5[..]));
+
+        let info = dib(INFO_HEADER, (1, 1), 16, BI_BITFIELDS, 0, &masks, &[0; 4]);
+        let image = to_image([v5, info.clone()]).unwrap().unwrap();
+        assert_eq!(&image.data[14..], &info[..], "the last bitmap wins");
+
+        let error = to_image([truncated]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Os);
     }
 }
