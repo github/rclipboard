@@ -570,7 +570,10 @@ impl EventThread {
                 );
             }
             Command::Get(mime, reply) => {
-                let _ = reply.send(self.receive(mime));
+                let pipe = self.receive(mime);
+                // A flush error means that the connection failed, so it stops the thread.
+                flush(&self.conn)?;
+                let _ = reply.send(pipe.map(|pipe| pipe.map(|(reader, _writer)| reader)));
             }
             Command::Set(items, reply) => {
                 let mimes = (!items.is_empty()).then_some(&items);
@@ -600,7 +603,9 @@ impl EventThread {
         Ok(())
     }
 
-    fn receive(&self, mime: String) -> Result<Option<io::PipeReader>> {
+    /// Requests this MIME type into a new pipe. Keep the write end until the
+    /// request is flushed.
+    fn receive(&self, mime: String) -> Result<Option<(io::PipeReader, io::PipeWriter)>> {
         let Some(offer) = &self.state.offer else {
             return Ok(None);
         };
@@ -609,9 +614,7 @@ impl EventThread {
         }
         let (reader, writer) = io::pipe().map_err(os)?;
         both!(offer, offer => offer.receive(mime, writer.as_fd()));
-        flush(&self.conn)?;
-        drop(writer);
-        Ok(Some(reader))
+        Ok(Some((reader, writer)))
     }
 }
 

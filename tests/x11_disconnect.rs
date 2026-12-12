@@ -7,8 +7,18 @@ use std::process::{Child, Command, Stdio};
 
 use rclipboard::{Clipboard, ErrorKind};
 
+/// An Xvfb process. Drop stops it.
+struct Xvfb(Child);
+
+impl Drop for Xvfb {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Starts Xvfb on a free display and points `DISPLAY` at it.
-fn start_xvfb() -> Child {
+fn start_xvfb() -> Xvfb {
     let mut xvfb = Command::new("Xvfb")
         .args(["-displayfd", "1", "-nolisten", "tcp"])
         .stdout(Stdio::piped())
@@ -24,7 +34,7 @@ fn start_xvfb() -> Child {
         std::env::remove_var("WAYLAND_DISPLAY");
         std::env::set_var("DISPLAY", format!(":{}", display.trim()));
     }
-    xvfb
+    Xvfb(xvfb)
 }
 
 #[test]
@@ -34,22 +44,18 @@ fn dead_x_server_disconnects_the_clipboard() {
     {
         return;
     }
-    let mut xvfb = start_xvfb();
+    let xvfb = start_xvfb();
     let clipboard = Clipboard::new().unwrap();
     clipboard.set_text("alpha").unwrap();
 
-    xvfb.kill().unwrap();
-    xvfb.wait().unwrap();
+    drop(xvfb);
     let error = clipboard.set_text("beta").unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Disconnected, "{error}");
     let error = clipboard.get_text().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Disconnected, "{error}");
 
-    let mut xvfb = start_xvfb();
+    let _xvfb = start_xvfb();
     let clipboard = Clipboard::new().unwrap();
     clipboard.set_text("gamma").unwrap();
     assert_eq!(clipboard.get_text().unwrap().as_deref(), Some("gamma"));
-    drop(clipboard);
-    xvfb.kill().unwrap();
-    xvfb.wait().unwrap();
 }
