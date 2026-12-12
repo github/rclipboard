@@ -21,6 +21,10 @@ pub enum ErrorKind {
     InvalidInput,
     /// The OS or another clipboard client reported an error.
     Os,
+    /// The X11 or Wayland connection of this [`Clipboard`](crate::Clipboard)
+    /// failed, or its event thread stopped. The `Clipboard` does not recover:
+    /// each later call returns this error. Create a new `Clipboard`.
+    Disconnected,
 }
 
 /// The result type of every clipboard operation.
@@ -50,6 +54,7 @@ impl fmt::Display for Error {
             ErrorKind::Timeout => "timed out",
             ErrorKind::InvalidInput => "invalid input",
             ErrorKind::Os => "OS error",
+            ErrorKind::Disconnected => "disconnected",
         };
         if self.message.is_empty() {
             f.write_str(kind)

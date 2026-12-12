@@ -1,7 +1,8 @@
 #!/bin/sh
-# Runs the unit tests and tests/live.rs on Linux in Docker: X11 under Xvfb,
-# Wayland under headless sway with wlr-data-control (Debian trixie) and with
-# ext-data-control (Debian sid), and the fallback from Wayland to X11.
+# Runs the unit tests, tests/live.rs and tests/x11_disconnect.rs on Linux in
+# Docker: X11 under Xvfb, Wayland under headless sway with wlr-data-control
+# (Debian trixie) and with ext-data-control (Debian sid), and the fallback from
+# Wayland to X11.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -38,7 +39,7 @@ for _ in $(seq 50); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 0.1; done
 
 echo "live: x11"
 env -u WAYLAND_DISPLAY DISPLAY=:99 RCLIPBOARD_LIVE=1 RCLIPBOARD_LIVE_BACKEND=x11 \
-    cargo test --locked --test live
+    cargo test --locked --test live --test x11_disconnect
 
 echo "live: wayland (wlr-data-control)"
 manager=zwlr_data_control_manager_v1'"$sway"'

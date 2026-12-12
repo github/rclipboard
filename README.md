@@ -39,6 +39,7 @@ fn main() -> rclipboard::Result<()> {
 - iOS: No file paths; reads can prompt on iOS 16 and later.
 - Android: Text and HTML only. Initialize `ndk-context` first and use the main thread.
 - Linux and BSDs: Tries Wayland, then X11. Clipboard data may not persist after process exit without a clipboard manager.
+  After a `Disconnected` error, the `Clipboard` does not recover; create a new one.
 
 Sensitive-content hints vary by platform. Android supports them on API 33 and later.
 

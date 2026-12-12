@@ -204,10 +204,11 @@ impl Wayland {
     }
 
     fn stopped(&self) -> Error {
-        os(self
+        let message = self
             .failure
             .get()
-            .map_or("the Wayland event thread stopped", String::as_str))
+            .map_or("the Wayland event thread stopped", String::as_str);
+        Error::new(ErrorKind::Disconnected, message)
     }
 }
 
@@ -787,6 +788,43 @@ mod tests {
             reader.read_to_end(&mut data).unwrap();
             assert_eq!(data, expected);
         }
+        drop(wayland);
+        compositor.stop().unwrap();
+    }
+
+    #[test]
+    fn dead_compositor_disconnects_the_clipboard() {
+        let (server_socket, client_socket) = UnixStream::pair().unwrap();
+        let mut compositor = Compositor::new(server_socket);
+        let failure = Failure::default();
+        let conn = Connection::from_socket(client_socket).unwrap();
+        let wayland =
+            Wayland::from_connection(conn, &Options::default(), Arc::clone(&failure)).unwrap();
+        let clipboard = crate::Clipboard {
+            backend: Box::new(wayland),
+            failure,
+        };
+        clipboard.set_text("alpha").unwrap();
+
+        // The compositor thread drops its display, which closes the client socket.
+        compositor.stop().unwrap();
+        let error = clipboard.set_text("beta").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Disconnected, "{error}");
+        let error = clipboard.get_text().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Disconnected, "{error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("disconnected: Wayland connection failed:"),
+            "{error}"
+        );
+
+        let (server_socket, client_socket) = UnixStream::pair().unwrap();
+        let mut compositor = Compositor::new(server_socket);
+        let conn = Connection::from_socket(client_socket).unwrap();
+        let wayland =
+            Wayland::from_connection(conn, &Options::default(), Failure::default()).unwrap();
+        wayland.set(&[(Kind::Text, b"gamma")]).unwrap();
         drop(wayland);
         compositor.stop().unwrap();
     }

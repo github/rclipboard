@@ -130,10 +130,11 @@ impl X11 {
     }
 
     fn stopped(&self) -> Error {
-        os(self
+        let message = self
             .failure
             .get()
-            .map_or("the X11 event thread stopped", String::as_str))
+            .map_or("the X11 event thread stopped", String::as_str);
+        Error::new(ErrorKind::Disconnected, message)
     }
 }
 

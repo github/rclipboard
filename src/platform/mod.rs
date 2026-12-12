@@ -53,8 +53,9 @@ mod x11;
 )))]
 compile_error!("rclipboard does not support this target");
 
-/// The error slot that a `Clipboard` shares with its backend. Clipboard-serving
-/// threads store their first `Os` error message here; later calls return it.
+/// The error slot that a `Clipboard` shares with its backend. The X11 and
+/// Wayland event threads store the message of the error that stopped them
+/// here; later calls return it as `Disconnected`.
 pub(crate) type Failure = Arc<OnceLock<String>>;
 
 pub(crate) trait Backend: Send + Sync {
