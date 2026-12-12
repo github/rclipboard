@@ -122,7 +122,8 @@ impl Clipboard {
         self.backend()?.get_image()
     }
 
-    /// The file paths on the clipboard, or `None` if it has none.
+    /// The file paths on the clipboard, or `None` if it has none. Linux and
+    /// the BSDs also read the GNOME, Nautilus and KDE file list formats.
     pub fn get_files(&self) -> Result<Option<Vec<PathBuf>>> {
         Ok(self
             .get(Kind::Files)?

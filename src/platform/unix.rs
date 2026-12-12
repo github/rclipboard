@@ -46,6 +46,14 @@ pub(super) const RTF: [&str; 2] = ["text/rtf", "application/rtf"];
 pub(super) const PNG: &str = mime::PNG;
 pub(super) const URI_LIST: &str = "text/uri-list";
 pub(super) const GNOME_FILES: &str = "x-special/gnome-copied-files";
+/// File list formats in the order that `get_files` prefers. KDE puts local
+/// paths in `text/uri-list` and its original URLs in the KDE format.
+pub(super) const FILES: [&str; 4] = [
+    URI_LIST,
+    GNOME_FILES,
+    "x-special/nautilus-clipboard",
+    "application/x-kde4-urilist",
+];
 const MARKER: &str = "x-kde-passwordManagerHint";
 
 /// Image formats in the order that `get_image` prefers, each with its MIME type.
