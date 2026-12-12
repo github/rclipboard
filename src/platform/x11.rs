@@ -2,8 +2,8 @@
 
 use std::io::{self, IoSlice};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -65,7 +65,7 @@ pub(crate) struct X11 {
     sensitive: bool,
     commands: Sender<Command>,
     waker: Waker,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
     failure: Failure,
 }
 
@@ -124,17 +124,22 @@ impl X11 {
             sensitive: options.sensitive,
             commands,
             waker,
-            thread: Some(thread),
+            thread: Mutex::new(Some(thread)),
             failure,
         })
     }
 
+    /// The error after the event thread stopped. It waits for the thread,
+    /// which can drop a reply before it stores its error.
     fn stopped(&self) -> Error {
+        let mut thread = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(thread) = thread.take() {
+            let _ = thread.join();
+        }
         let message = self
             .failure
-            .get()
-            .map_or("the X11 event thread stopped", String::as_str);
-        Error::new(ErrorKind::Disconnected, message)
+            .get_or_init(|| "the X11 event thread stopped".to_owned());
+        Error::new(ErrorKind::Disconnected, message.clone())
     }
 }
 
@@ -229,7 +234,11 @@ impl Drop for X11 {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Exit);
         self.waker.wake();
-        if let Some(thread) = self.thread.take() {
+        let thread = self
+            .thread
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(thread) = thread.take() {
             let _ = thread.join();
         }
     }
