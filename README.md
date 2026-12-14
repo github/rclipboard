@@ -1,6 +1,7 @@
 # rclipboard
 
 [![CI](https://github.com/github/rclipboard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/github/rclipboard/actions/workflows/ci.yml)
+[![docs.rs](https://docs.rs/rclipboard/badge.svg)](https://docs.rs/rclipboard/latest/rclipboard/)
 ![MSRV: 1.88](https://img.shields.io/badge/MSRV-1.88-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
