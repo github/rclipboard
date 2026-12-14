@@ -11,7 +11,7 @@ use std::time::Instant;
 use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_callback::{self, WlCallback};
-use wayland_client::protocol::wl_registry::WlRegistry;
+use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child};
 use wayland_protocols::ext::data_control::v1::client::{
@@ -66,6 +66,8 @@ macro_rules! both {
     };
 }
 
+type Manager = Family<ExtDataControlManagerV1, ZwlrDataControlManagerV1>;
+/// The data control device of one seat, with the manager that made it.
 type Control = Family<
     (ExtDataControlManagerV1, ExtDataControlDeviceV1),
     (ZwlrDataControlManagerV1, ZwlrDataControlDeviceV1),
@@ -119,39 +121,42 @@ impl Wayland {
         let (globals, mut queue) =
             registry_queue_init::<State>(&conn).map_err(|e| no_backend(&e))?;
         let qh = queue.handle();
-        let manager: Family<ExtDataControlManagerV1, ZwlrDataControlManagerV1> =
-            match globals.bind(&qh, 1..=1, ()) {
-                Ok(manager) => Family::Ext(manager),
-                Err(_) => Family::Wlr(
-                    globals
-                        .bind(&qh, 1..=2, ())
-                        .map_err(|_| no_backend(&"the compositor has no data control protocol"))?,
-                ),
-            };
+        let manager: Manager = match globals.bind(&qh, 1..=1, ()) {
+            Ok(manager) => Family::Ext(manager),
+            Err(_) => Family::Wlr(
+                globals
+                    .bind(&qh, 1..=2, ())
+                    .map_err(|_| no_backend(&"the compositor has no data control protocol"))?,
+            ),
+        };
         if options.selection == Selection::Secondary {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "Wayland has no secondary selection",
             ));
         }
-        let seat: WlSeat = globals
-            .bind(&qh, 1..=1, ())
-            .map_err(|_| no_backend(&"the compositor has no seat"))?;
-        let control: Control = both!(manager, manager, wrap => {
-            let device = manager.get_data_device(&seat, &qh, ());
-            wrap((manager, device))
+        let seats: Vec<u32> = globals.contents().with_list(|list| {
+            list.iter()
+                .filter(|global| global.interface == WlSeat::interface().name)
+                .map(|global| global.name)
+                .collect()
         });
+        if seats.is_empty() {
+            return Err(no_backend(&"the compositor has no seat"));
+        }
         let primary = options.selection == Selection::Primary;
         let mut state = State {
             primary,
             has_primary: false,
-            offer: None,
-            source: None,
-            retired: Vec::new(),
+            manager,
+            seats: Vec::new(),
+            sources: Vec::new(),
             synced: true,
-            finished: false,
             writers: Writers::spawn()?,
         };
+        for name in seats {
+            state.add_seat(name, &globals.registry().bind(name, 1, &qh, ()), &qh);
+        }
         queue.roundtrip(&mut state).map_err(os)?;
         if primary && !state.has_primary {
             return Err(Error::new(
@@ -165,7 +170,6 @@ impl Wayland {
             conn,
             queue,
             qh,
-            control,
             state,
             pending: None,
         };
@@ -254,7 +258,7 @@ impl Backend for Wayland {
                 ));
             }
         }
-        let items = native_items(items, &[TEXT], self.sensitive);
+        let items = native_items(items, &[TEXT, "text/plain", "UTF8_STRING"], self.sensitive);
         // The compositor sends every reader the whole offer at once, and
         // libwayland-server drops a client it cannot write that burst to
         // (about 190 KB in testing). Each `offer` event is 12 bytes plus the
@@ -457,33 +461,106 @@ struct State {
     primary: bool,
     /// The compositor sent a primary selection event, so it supports it.
     has_primary: bool,
-    /// The current offer of the configured selection.
-    offer: Option<Offer>,
-    source: Option<(Source, Items<String>)>,
-    /// Replaced sources stay alive until the compositor cancels them.
-    retired: Vec<(Source, Items<String>)>,
+    manager: Manager,
+    /// Writes go to every seat. Reads use the first seat.
+    seats: Vec<Seat>,
+    /// Our sources stay alive until the compositor cancels them.
+    sources: Vec<(Source, Arc<Items<String>>)>,
     synced: bool,
-    finished: bool,
     writers: Writers,
 }
 
+struct Seat {
+    /// The registry name of the seat global.
+    name: u32,
+    control: Control,
+    /// The current offer of the configured selection on this seat.
+    offer: Option<Offer>,
+}
+
+impl Seat {
+    fn id(&self) -> ObjectId {
+        both!(&self.control, (_, device) => device.id())
+    }
+}
+
 impl State {
-    fn selection(&mut self, primary: bool, offer: Option<Offer>) {
+    fn add_seat(&mut self, name: u32, seat: &WlSeat, qh: &QueueHandle<State>) {
+        let control = both!(&self.manager, manager, wrap => {
+            wrap((manager.clone(), manager.get_data_device(seat, qh, ())))
+        });
+        self.seats.push(Seat {
+            name,
+            control,
+            offer: None,
+        });
+    }
+
+    /// The current offer of the configured selection, from the first seat.
+    fn offer(&self) -> Option<&Offer> {
+        self.seats.first()?.offer.as_ref()
+    }
+
+    fn selection(&mut self, device: &ObjectId, primary: bool, offer: Option<Offer>) {
         self.has_primary |= primary;
-        if primary == self.primary {
-            if let Some(old) = std::mem::replace(&mut self.offer, offer) {
-                old.destroy();
+        let seat = self.seats.iter_mut().find(|seat| seat.id() == *device);
+        match seat {
+            Some(seat) if primary == self.primary => {
+                if let Some(old) = std::mem::replace(&mut seat.offer, offer) {
+                    old.destroy();
+                }
             }
-        } else if let Some(offer) = offer {
-            offer.destroy();
+            _ => {
+                if let Some(offer) = offer {
+                    offer.destroy();
+                }
+            }
+        }
+    }
+
+    /// Drops the first seat that matches. A seat goes away with a `finished`
+    /// event on its device, a `global_remove` for its name, or both.
+    fn remove_seat(&mut self, matches: impl Fn(&Seat) -> bool) {
+        if let Some(index) = self.seats.iter().position(matches) {
+            let seat = self.seats.remove(index);
+            if let Some(offer) = seat.offer {
+                offer.destroy();
+            }
+            both!(seat.control, (_, device) => device.destroy());
+        }
+    }
+
+    /// Replaces the selection on every seat. Empty items clear it.
+    fn set(&mut self, items: Items<String>, qh: &QueueHandle<State>) {
+        let items = Arc::new(items);
+        let primary = self.primary;
+        for seat in &self.seats {
+            // A source can serve only one seat.
+            let source: Option<Source> = both!(&seat.control, (manager, device), wrap => {
+                let source = (!items.is_empty()).then(|| {
+                    let source = manager.create_data_source(qh, ());
+                    for (mime, _) in items.iter() {
+                        source.offer(mime.clone());
+                    }
+                    source
+                });
+                if primary {
+                    device.set_primary_selection(source.as_ref());
+                } else {
+                    device.set_selection(source.as_ref());
+                }
+                source.map(wrap)
+            });
+            if let Some(source) = source {
+                self.sources.push((source, Arc::clone(&items)));
+            }
         }
     }
 
     fn send(&mut self, id: &ObjectId, mime: &str, fd: OwnedFd) {
         let data = self
-            .source
+            .sources
             .iter()
-            .chain(&self.retired)
             .find(|(source, _)| both!(source, source => source.id()) == *id)
             .and_then(|(_, items)| items.iter().find(|(name, _)| name == mime))
             .map(|(_, data)| Arc::clone(data));
@@ -493,22 +570,14 @@ impl State {
     }
 
     fn cancelled(&mut self, id: &ObjectId) {
-        let matches =
-            |(source, _): &(Source, Items<String>)| both!(source, source => source.id()) == *id;
-        if self.source.as_ref().is_some_and(matches) {
-            let (source, _) = self.source.take().unwrap();
-            both!(source, source => source.destroy());
-        } else if let Some(index) = self.retired.iter().position(matches) {
-            let (source, _) = self.retired.remove(index);
+        if let Some(index) = self
+            .sources
+            .iter()
+            .position(|(source, _)| both!(source, source => source.id()) == *id)
+        {
+            let (source, _) = self.sources.remove(index);
             both!(source, source => source.destroy());
         }
-    }
-
-    fn replace_source(&mut self, source: Option<Source>, items: Items<String>) {
-        if let Some(old) = self.source.take() {
-            self.retired.push(old);
-        }
-        self.source = source.map(|source| (source, items));
     }
 }
 
@@ -516,7 +585,6 @@ struct EventThread {
     conn: Connection,
     queue: EventQueue<State>,
     qh: QueueHandle<State>,
-    control: Control,
     state: State,
     /// The reply of a write that waits for its sync.
     pending: Option<Sender<()>>,
@@ -532,7 +600,7 @@ impl EventThread {
     fn serve(&mut self, commands: &Receiver<Command>, wakeup: &Wakeup) -> Result<()> {
         loop {
             self.queue.dispatch_pending(&mut self.state).map_err(os)?;
-            if self.state.finished {
+            if self.state.seats.is_empty() {
                 return Err(os("the compositor ended the data control device"));
             }
             if self.state.synced
@@ -570,13 +638,7 @@ impl EventThread {
     fn command(&mut self, command: Command) -> Result<()> {
         match command {
             Command::Formats(reply) => {
-                let _ = reply.send(
-                    self.state
-                        .offer
-                        .as_ref()
-                        .map(Offer::mimes)
-                        .unwrap_or_default(),
-                );
+                let _ = reply.send(self.state.offer().map(Offer::mimes).unwrap_or_default());
             }
             Command::Get(mime, reply) => {
                 let pipe = self.receive(mime);
@@ -585,24 +647,7 @@ impl EventThread {
                 let _ = reply.send(pipe.map(|pipe| pipe.map(|(reader, _writer)| reader)));
             }
             Command::Set(items, reply) => {
-                let mimes = (!items.is_empty()).then_some(&items);
-                let primary = self.state.primary;
-                let source: Option<Source> = both!(&self.control, (manager, device), wrap => {
-                    let source = mimes.map(|mimes| {
-                        let source = manager.create_data_source(&self.qh, ());
-                        for (mime, _) in mimes {
-                            source.offer(mime.clone());
-                        }
-                        source
-                    });
-                    if primary {
-                        device.set_primary_selection(source.as_ref());
-                    } else {
-                        device.set_selection(source.as_ref());
-                    }
-                    source.map(wrap)
-                });
-                self.state.replace_source(source, items);
+                self.state.set(items, &self.qh);
                 self.conn.display().sync(&self.qh, ());
                 self.state.synced = false;
                 self.pending = Some(reply);
@@ -615,7 +660,7 @@ impl EventThread {
     /// Requests this MIME type into a new pipe. Keep the write end until the
     /// request is flushed.
     fn receive(&self, mime: String) -> Result<Option<(io::PipeReader, io::PipeWriter)>> {
-        let Some(offer) = &self.state.offer else {
+        let Some(offer) = self.state.offer() else {
             return Ok(None);
         };
         if !offer.mimes().contains(&mime) {
@@ -629,13 +674,24 @@ impl EventThread {
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
     fn event(
-        _: &mut State,
-        _: &WlRegistry,
-        _: <WlRegistry as Proxy>::Event,
+        state: &mut State,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
         _: &GlobalListContents,
         _: &Connection,
-        _: &QueueHandle<State>,
+        qh: &QueueHandle<State>,
     ) {
+        match event {
+            wl_registry::Event::Global {
+                name, interface, ..
+            } if interface == WlSeat::interface().name => {
+                state.add_seat(name, &registry.bind(name, 1, qh, ()), qh);
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                state.remove_seat(|seat| seat.name == name);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -684,7 +740,7 @@ macro_rules! dispatch {
         impl Dispatch<$Device, ()> for State {
             fn event(
                 state: &mut State,
-                _: &$Device,
+                device: &$Device,
                 event: $device::Event,
                 _: &(),
                 _: &Connection,
@@ -692,12 +748,14 @@ macro_rules! dispatch {
             ) {
                 match event {
                     $device::Event::Selection { id } => {
-                        state.selection(false, id.map(Family::$variant))
+                        state.selection(&device.id(), false, id.map(Family::$variant))
                     }
                     $device::Event::PrimarySelection { id } => {
-                        state.selection(true, id.map(Family::$variant))
+                        state.selection(&device.id(), true, id.map(Family::$variant))
                     }
-                    $device::Event::Finished => state.finished = true,
+                    $device::Event::Finished => {
+                        state.remove_seat(|seat| seat.id() == device.id())
+                    }
                     _ => {}
                 }
             }
@@ -771,18 +829,17 @@ mod tests {
         zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
         zwlr_data_control_manager_v1::{self, ZwlrDataControlManagerV1},
         zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
-        zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
+        zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
     };
     use wayland_server::{
         Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
-        backend::{ClientData as ServerClientData, ClientId, DisconnectReason},
+        backend::{ClientData as ServerClientData, ClientId, DisconnectReason, GlobalId},
         protocol::wl_seat::WlSeat as ServerSeat,
     };
 
-    #[test]
-    fn pending_send_survives_source_replacement() {
+    fn connect(compositor_seats: usize) -> (Compositor, Wayland) {
         let (server_socket, client_socket) = UnixStream::pair().unwrap();
-        let mut compositor = Compositor::new(server_socket);
+        let compositor = Compositor::new(server_socket, compositor_seats);
         let conn = Connection::from_socket(client_socket).unwrap();
         let wayland = Wayland::from_connection(
             conn,
@@ -790,6 +847,12 @@ mod tests {
             Arc::new(std::sync::OnceLock::new()),
         )
         .unwrap();
+        (compositor, wayland)
+    }
+
+    #[test]
+    fn pending_send_survives_source_replacement() {
+        let (mut compositor, wayland) = connect(1);
 
         wayland.set(&[(Kind::Text, b"alpha")]).unwrap();
         wayland.set(&[(Kind::Text, b"beta")]).unwrap();
@@ -808,7 +871,7 @@ mod tests {
     #[test]
     fn dead_compositor_disconnects_the_clipboard() {
         let (server_socket, client_socket) = UnixStream::pair().unwrap();
-        let mut compositor = Compositor::new(server_socket);
+        let mut compositor = Compositor::new(server_socket, 1);
         let failure = Failure::default();
         let conn = Connection::from_socket(client_socket).unwrap();
         let wayland =
@@ -832,12 +895,24 @@ mod tests {
             "{error}"
         );
 
-        let (server_socket, client_socket) = UnixStream::pair().unwrap();
-        let mut compositor = Compositor::new(server_socket);
-        let conn = Connection::from_socket(client_socket).unwrap();
-        let wayland =
-            Wayland::from_connection(conn, &Options::default(), Failure::default()).unwrap();
+        let (mut compositor, wayland) = connect(1);
         wayland.set(&[(Kind::Text, b"gamma")]).unwrap();
+        drop(wayland);
+        compositor.stop().unwrap();
+    }
+
+    #[test]
+    fn write_offers_text_aliases_on_every_seat() {
+        let (mut compositor, wayland) = connect(2);
+
+        wayland
+            .set(&[(Kind::Html, b"<b>hi</b>"), (Kind::Text, b"hi")])
+            .unwrap();
+
+        // `set` returns after a roundtrip, so the compositor has seen every request.
+        let mimes = [HTML, TEXT, "text/plain", "UTF8_STRING"].map(str::to_owned);
+        let selections: Vec<_> = compositor.selections.try_iter().collect();
+        assert_eq!(selections, [(0, mimes.to_vec()), (1, mimes.to_vec())]);
         drop(wayland);
         compositor.stop().unwrap();
     }
@@ -852,7 +927,7 @@ mod tests {
         let (server_socket, client_socket) = UnixStream::pair().unwrap();
         // This copy keeps the socket open after the compositor closes its own.
         let server_copy = server_socket.try_clone().unwrap();
-        let mut compositor = Compositor::new(server_socket);
+        let mut compositor = Compositor::new(server_socket, 1);
         let failure = Failure::default();
         let conn = Connection::from_socket(client_socket).unwrap();
         let wayland =
@@ -872,35 +947,186 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Disconnected, "{error}");
     }
 
+    #[test]
+    fn write_follows_added_and_removed_seats() {
+        let (mut compositor, wayland) = connect(1);
+        let seats = |compositor: &Compositor| -> Vec<usize> {
+            compositor
+                .selections
+                .try_iter()
+                .map(|(seat, _)| seat)
+                .collect()
+        };
+
+        compositor.command(ServerCommand::AddSeat);
+        // The first write can miss the new seat: the client may not have seen it yet.
+        wayland.set(&[(Kind::Text, b"one")]).unwrap();
+        seats(&compositor);
+        wayland.set(&[(Kind::Text, b"two")]).unwrap();
+        assert_eq!(seats(&compositor), [0, 1]);
+
+        compositor.command(ServerCommand::RemoveSeat(0));
+        wayland.set(&[(Kind::Text, b"three")]).unwrap();
+        seats(&compositor);
+        wayland.set(&[(Kind::Text, b"four")]).unwrap();
+        assert_eq!(seats(&compositor), [1]);
+        drop(wayland);
+        compositor.stop().unwrap();
+    }
+
+    #[test]
+    fn write_survives_replacing_the_last_seat() {
+        let (mut compositor, wayland) = connect(1);
+        let seats = |compositor: &Compositor| -> Vec<usize> {
+            compositor
+                .selections
+                .try_iter()
+                .map(|(seat, _)| seat)
+                .collect()
+        };
+
+        // One flush sends `finished` for the last device and the new seat's
+        // global, so the client dispatches them together.
+        compositor.command(ServerCommand::ReplaceSeat(0));
+        wayland.set(&[(Kind::Text, b"one")]).unwrap();
+        seats(&compositor);
+        wayland.set(&[(Kind::Text, b"two")]).unwrap();
+        assert_eq!(seats(&compositor), [1]);
+        drop(wayland);
+        compositor.stop().unwrap();
+    }
+
+    #[test]
+    fn seat_goes_away_with_its_global() {
+        let (mut compositor, wayland) = connect(2);
+        let seats = |compositor: &Compositor| -> Vec<usize> {
+            compositor
+                .selections
+                .try_iter()
+                .map(|(seat, _)| seat)
+                .collect()
+        };
+        compositor.command(ServerCommand::Offer(0, "zero"));
+        compositor.command(ServerCommand::Offer(1, "one"));
+        // `set` waits for a roundtrip, so the client has seen both offers.
+        wayland.set(&[(Kind::Text, b"a")]).unwrap();
+        assert_eq!(wayland.formats().unwrap(), ["zero"]);
+
+        // Some compositors remove a seat's global without `finished`.
+        compositor.command(ServerCommand::RemoveGlobal(0));
+        wayland.set(&[(Kind::Text, b"b")]).unwrap();
+        seats(&compositor);
+        wayland.set(&[(Kind::Text, b"c")]).unwrap();
+        assert_eq!(seats(&compositor), [1]);
+        assert_eq!(wayland.formats().unwrap(), ["one"]);
+        drop(wayland);
+        compositor.stop().unwrap();
+    }
+
     type ServerSource = ZwlrDataControlSourceV1;
+    type ServerOffer = ZwlrDataControlOfferV1;
 
     struct ServerState {
-        source: Option<ServerSource>,
+        handle: DisplayHandle,
+        /// The global of each seat, by index. None after its removal.
+        seats: Vec<Option<GlobalId>>,
+        devices: Vec<(usize, ZwlrDataControlDeviceV1)>,
+        /// The current source of each seat.
+        sources: Vec<(usize, ServerSource)>,
         transfers: mpsc::Sender<io::PipeReader>,
+        /// The seat and the offered MIME types of each `set_selection`.
+        selections: mpsc::Sender<(usize, Vec<String>)>,
+    }
+
+    impl ServerState {
+        fn add_seat(&mut self) {
+            let index = self.seats.len();
+            let global = self
+                .handle
+                .create_global::<ServerState, ServerSeat, _>(1, index);
+            self.seats.push(Some(global));
+        }
+
+        /// Ends the seat's devices, then removes its global, as wlroots does.
+        fn remove_seat(&mut self, index: usize) {
+            for (_, device) in self.devices.iter().filter(|(seat, _)| *seat == index) {
+                device.finished();
+            }
+            self.devices.retain(|(seat, _)| *seat != index);
+            self.remove_global(index);
+        }
+
+        /// Removes the seat's global and leaves its devices alone, as Smithay does.
+        fn remove_global(&mut self, index: usize) {
+            if let Some(global) = self.seats[index].take() {
+                self.handle.remove_global::<ServerState>(global);
+            }
+        }
+
+        /// Sends the seat's devices a selection that offers `mime`.
+        fn offer(&mut self, index: usize, mime: &str) {
+            for (_, device) in self.devices.iter().filter(|(seat, _)| *seat == index) {
+                let offer = device
+                    .client()
+                    .unwrap()
+                    .create_resource::<ServerOffer, _, ServerState>(
+                        &self.handle,
+                        device.version(),
+                        (),
+                    )
+                    .unwrap();
+                device.data_offer(&offer);
+                offer.offer(mime.to_owned());
+                device.selection(Some(&offer));
+            }
+        }
+    }
+
+    enum ServerCommand {
+        AddSeat,
+        RemoveSeat(usize),
+        RemoveGlobal(usize),
+        /// Sets the seat's selection to an offer of this MIME type.
+        Offer(usize, &'static str),
+        /// Removes the seat and adds a new one.
+        ReplaceSeat(usize),
+        Stop,
     }
 
     struct Compositor {
-        stop: UnixStream,
+        commands: mpsc::Sender<ServerCommand>,
+        wake: UnixStream,
+        done: Receiver<()>,
         thread: Option<JoinHandle<io::Result<()>>>,
         transfers: Receiver<io::PipeReader>,
+        selections: Receiver<(usize, Vec<String>)>,
     }
 
     impl Compositor {
-        fn new(socket: UnixStream) -> Compositor {
+        fn new(socket: UnixStream, seats: usize) -> Compositor {
             let mut display = Display::<ServerState>::new().unwrap();
             let mut handle = display.handle();
-            let _ = handle.create_global::<ServerState, ServerSeat, _>(1, ());
             let _ = handle.create_global::<ServerState, ZwlrDataControlManagerV1, _>(1, ());
             handle
                 .insert_client(socket, Arc::new(TestClientData))
                 .unwrap();
 
             let (transfer_sender, transfers) = mpsc::channel();
+            let (selection_sender, selections) = mpsc::channel();
             let mut state = ServerState {
-                source: None,
+                handle,
+                seats: Vec::new(),
+                devices: Vec::new(),
+                sources: Vec::new(),
                 transfers: transfer_sender,
+                selections: selection_sender,
             };
-            let (stop, wake) = UnixStream::pair().unwrap();
+            for _ in 0..seats {
+                state.add_seat();
+            }
+            let (commands, command_receiver) = mpsc::channel();
+            let (done_sender, done) = mpsc::channel();
+            let (wake, wakeup) = UnixStream::pair().unwrap();
             let thread = thread::spawn(move || {
                 loop {
                     let mut fds = [
@@ -910,7 +1136,7 @@ mod tests {
                             revents: 0,
                         },
                         libc::pollfd {
-                            fd: wake.as_raw_fd(),
+                            fd: wakeup.as_raw_fd(),
                             events: libc::POLLIN,
                             revents: 0,
                         },
@@ -924,7 +1150,20 @@ mod tests {
                         return Err(error);
                     }
                     if fds[1].revents & libc::POLLIN != 0 {
-                        return Ok(());
+                        (&wakeup).read_exact(&mut [0])?;
+                        match command_receiver.recv() {
+                            Ok(ServerCommand::AddSeat) => state.add_seat(),
+                            Ok(ServerCommand::RemoveSeat(index)) => state.remove_seat(index),
+                            Ok(ServerCommand::RemoveGlobal(index)) => state.remove_global(index),
+                            Ok(ServerCommand::Offer(index, mime)) => state.offer(index, mime),
+                            Ok(ServerCommand::ReplaceSeat(index)) => {
+                                state.remove_seat(index);
+                                state.add_seat();
+                            }
+                            Ok(ServerCommand::Stop) | Err(_) => return Ok(()),
+                        }
+                        display.flush_clients()?;
+                        let _ = done_sender.send(());
                     }
                     if fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
                         display.dispatch_clients(&mut state)?;
@@ -933,14 +1172,28 @@ mod tests {
                 }
             });
             Compositor {
-                stop,
+                commands,
+                wake,
+                done,
                 thread: Some(thread),
                 transfers,
+                selections,
+            }
+        }
+
+        /// Runs the command on the compositor thread. Returns after the
+        /// compositor sends its events, except for `Stop`.
+        fn command(&mut self, command: ServerCommand) {
+            let stop = matches!(command, ServerCommand::Stop);
+            self.commands.send(command).unwrap();
+            self.wake.write_all(&[1]).unwrap();
+            if !stop {
+                self.done.recv().unwrap();
             }
         }
 
         fn stop(&mut self) -> io::Result<()> {
-            self.stop.write_all(&[1])?;
+            self.command(ServerCommand::Stop);
             if let Some(thread) = self.thread.take() {
                 thread
                     .join()
@@ -952,11 +1205,10 @@ mod tests {
 
     impl Drop for Compositor {
         fn drop(&mut self) {
-            if self.thread.is_some() {
-                let _ = self.stop.write_all(&[1]);
-                if let Some(thread) = self.thread.take() {
-                    let _ = thread.join();
-                }
+            if let Some(thread) = self.thread.take() {
+                let _ = self.commands.send(ServerCommand::Stop);
+                let _ = self.wake.write_all(&[1]);
+                let _ = thread.join();
             }
         }
     }
@@ -969,26 +1221,26 @@ mod tests {
         fn disconnected(&self, _: ClientId, _: DisconnectReason) {}
     }
 
-    impl GlobalDispatch<ServerSeat, ()> for ServerState {
+    impl GlobalDispatch<ServerSeat, usize> for ServerState {
         fn bind(
             _: &mut ServerState,
             _: &DisplayHandle,
             _: &Client,
             resource: New<ServerSeat>,
-            _: &(),
+            index: &usize,
             data_init: &mut DataInit<'_, ServerState>,
         ) {
-            data_init.init(resource, ());
+            data_init.init(resource, *index);
         }
     }
 
-    impl Dispatch<ServerSeat, ()> for ServerState {
+    impl Dispatch<ServerSeat, usize> for ServerState {
         fn request(
             _: &mut ServerState,
             _: &Client,
             _: &ServerSeat,
             _: <ServerSeat as Resource>::Request,
-            _: &(),
+            _: &usize,
             _: &DisplayHandle,
             _: &mut DataInit<'_, ServerState>,
         ) {
@@ -1010,50 +1262,52 @@ mod tests {
 
     impl Dispatch<ZwlrDataControlManagerV1, ()> for ServerState {
         fn request(
-            _: &mut ServerState,
-            client: &Client,
+            state: &mut ServerState,
+            _: &Client,
             _: &ZwlrDataControlManagerV1,
             request: zwlr_data_control_manager_v1::Request,
             _: &(),
-            handle: &DisplayHandle,
+            _: &DisplayHandle,
             data_init: &mut DataInit<'_, ServerState>,
         ) {
             match request {
                 zwlr_data_control_manager_v1::Request::CreateDataSource { id } => {
-                    data_init.init(id, ());
+                    data_init.init(id, Mimes::default());
                 }
-                zwlr_data_control_manager_v1::Request::GetDataDevice { id, .. } => {
-                    // Each new device starts with a text selection.
-                    let device = data_init.init(id, ());
-                    let offer = client
-                        .create_resource::<ZwlrDataControlOfferV1, (), ServerState>(
-                            handle,
-                            device.version(),
-                            (),
-                        )
-                        .unwrap();
-                    device.data_offer(&offer);
-                    offer.offer(TEXT.to_owned());
-                    device.selection(Some(&offer));
+                zwlr_data_control_manager_v1::Request::GetDataDevice { id, seat } => {
+                    let index = *seat.data::<usize>().unwrap();
+                    let device = data_init.init(id, index);
+                    state.devices.push((index, device));
+                    state.offer(index, TEXT);
                 }
                 _ => {}
             }
         }
     }
 
-    impl Dispatch<ZwlrDataControlDeviceV1, ()> for ServerState {
+    impl Dispatch<ZwlrDataControlDeviceV1, usize> for ServerState {
         fn request(
             state: &mut ServerState,
             _: &Client,
             _: &ZwlrDataControlDeviceV1,
             request: zwlr_data_control_device_v1::Request,
-            _: &(),
+            index: &usize,
             _: &DisplayHandle,
             _: &mut DataInit<'_, ServerState>,
         ) {
-            if let zwlr_data_control_device_v1::Request::SetSelection { source, .. } = request
-                && let Some(old) = std::mem::replace(&mut state.source, source)
-            {
+            let zwlr_data_control_device_v1::Request::SetSelection { source } = request else {
+                return;
+            };
+            if let Some(source) = &source {
+                let mimes = source.data::<Mimes>().unwrap().lock().unwrap().clone();
+                state.selections.send((*index, mimes)).unwrap();
+            }
+            let position = state.sources.iter().position(|(seat, _)| seat == index);
+            let old = position.map(|position| state.sources.remove(position).1);
+            if let Some(source) = source {
+                state.sources.push((*index, source));
+            }
+            if let Some(old) = old {
                 let (reader, writer) = io::pipe().unwrap();
                 old.send(TEXT.to_owned(), writer.as_fd());
                 old.cancelled();
@@ -1062,25 +1316,28 @@ mod tests {
         }
     }
 
-    impl Dispatch<ServerSource, ()> for ServerState {
+    impl Dispatch<ServerSource, Mimes> for ServerState {
         fn request(
             _: &mut ServerState,
             _: &Client,
             _: &ServerSource,
-            _: <ServerSource as Resource>::Request,
-            _: &(),
+            request: <ServerSource as Resource>::Request,
+            mimes: &Mimes,
             _: &DisplayHandle,
             _: &mut DataInit<'_, ServerState>,
         ) {
+            if let zwlr_data_control_source_v1::Request::Offer { mime_type } = request {
+                mimes.lock().unwrap().push(mime_type);
+            }
         }
     }
 
-    impl Dispatch<ZwlrDataControlOfferV1, ()> for ServerState {
+    impl Dispatch<ServerOffer, ()> for ServerState {
         fn request(
             _: &mut ServerState,
             _: &Client,
-            _: &ZwlrDataControlOfferV1,
-            _: <ZwlrDataControlOfferV1 as Resource>::Request,
+            _: &ServerOffer,
+            _: <ServerOffer as Resource>::Request,
             _: &(),
             _: &DisplayHandle,
             _: &mut DataInit<'_, ServerState>,
