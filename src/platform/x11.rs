@@ -46,6 +46,7 @@ x11rb::atom_manager! {
 
 /// Targets that the backend serves itself, so `formats()` hides them and `set_raw` rejects them.
 const RESERVED: [&str; 5] = ["TARGETS", "TIMESTAMP", "MULTIPLE", "SAVE_TARGETS", "INCR"];
+const MAX_TRANSFER_SIZE: usize = 1 << 30;
 
 /// `InternAtom` carries the name length in 16 bits, and x11rb panics past it.
 fn check_name(name: &str) -> Result<()> {
@@ -444,12 +445,19 @@ impl Reader {
         if reply.type_ != self.atoms.INCR {
             return Ok(Some((reply.type_, reply.value)));
         }
+        let deadline = Instant::now() + TIMEOUT;
         let mut data = Vec::new();
         loop {
-            self.wait(|event| self.is_new_value(event))?;
+            self.wait_until(|event| self.is_new_value(event), deadline)?;
             let chunk = self.take_property()?;
             if chunk.value.is_empty() {
                 return Ok(Some((chunk.type_, data)));
+            }
+            if chunk.value.len() > MAX_TRANSFER_SIZE - data.len() {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "the X11 clipboard data is too large",
+                ));
             }
             data.extend_from_slice(&chunk.value);
         }
@@ -472,7 +480,14 @@ impl Reader {
 
     /// Waits for the first event that matches, with the no-progress limit.
     fn wait(&self, mut matches: impl FnMut(&Event) -> bool) -> Result<Event> {
-        let deadline = Instant::now() + TIMEOUT;
+        self.wait_until(&mut matches, Instant::now() + TIMEOUT)
+    }
+
+    fn wait_until(
+        &self,
+        mut matches: impl FnMut(&Event) -> bool,
+        deadline: Instant,
+    ) -> Result<Event> {
         loop {
             self.conn.flush().map_err(os)?;
             while let Some(event) = self.conn.poll_for_event().map_err(os)? {
