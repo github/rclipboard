@@ -1,6 +1,6 @@
 //! The X11 backend.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::{self, IoSlice};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -10,12 +10,12 @@ use std::time::Instant;
 
 use x11rb::connection::{Connection as _, RequestConnection as _, SequenceNumber};
 use x11rb::errors::{ConnectionError, ReplyError, ReplyOrIdError};
-use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, EventMask,
     PropMode, Property, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent,
     Timestamp, Window, WindowClass,
 };
+use x11rb::protocol::{ErrorKind as X11ErrorKind, Event};
 use x11rb::reexports::x11rb_protocol::parse_display::parse_display;
 use x11rb::reexports::x11rb_protocol::xauth::get_auth;
 use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
@@ -111,7 +111,7 @@ impl X11 {
             stored: None,
             claim: 0,
             pending: None,
-            transfers: HashMap::new(),
+            transfers: BTreeMap::new(),
             handoff: None,
             exiting: false,
         };
@@ -518,7 +518,7 @@ struct Owner {
     claim: SequenceNumber,
     /// New targets that wait for a server time before the claim.
     pending: Option<(Items<Atom>, Sender<Result<()>>)>,
-    transfers: HashMap<(Window, Atom), Transfer>,
+    transfers: BTreeMap<Window, BTreeMap<Atom, Transfer>>,
     /// The no-progress deadline of the clipboard-manager handoff.
     handoff: Option<Instant>,
     exiting: bool,
@@ -554,7 +554,10 @@ impl Owner {
                 busy = true;
             }
             let now = Instant::now();
-            self.transfers.retain(|_, transfer| transfer.deadline > now);
+            self.transfers.retain(|_, properties| {
+                properties.retain(|_, transfer| transfer.deadline > now);
+                !properties.is_empty()
+            });
             if self.handoff.is_some_and(|deadline| deadline <= now) {
                 self.handoff = None;
             }
@@ -567,6 +570,7 @@ impl Owner {
             let deadline = self
                 .transfers
                 .values()
+                .flat_map(BTreeMap::values)
                 .map(|transfer| transfer.deadline)
                 .chain(self.handoff)
                 .min();
@@ -710,9 +714,9 @@ impl Owner {
             {
                 self.handoff = None;
             }
-            Event::Error(error) => self
-                .transfers
-                .retain(|(requestor, _), _| *requestor != error.bad_value),
+            Event::Error(error) if error.error_kind == X11ErrorKind::Window => {
+                self.transfers.remove(&error.bad_value);
+            }
             _ => {}
         }
         Ok(())
@@ -810,8 +814,8 @@ impl Owner {
                 atoms.INCR,
                 &[u32::try_from(data.len()).unwrap_or(u32::MAX)],
             )?;
-            self.transfers.insert(
-                (requestor, property),
+            self.transfers.entry(requestor).or_default().insert(
+                property,
                 Transfer {
                     target,
                     data,
@@ -869,8 +873,10 @@ impl Owner {
         window: Window,
         property: Atom,
     ) -> std::result::Result<(), ConnectionError> {
-        let key = (window, property);
-        let Some(transfer) = self.transfers.get_mut(&key) else {
+        let Some(properties) = self.transfers.get_mut(&window) else {
+            return Ok(());
+        };
+        let Some(transfer) = properties.get_mut(&property) else {
             return Ok(());
         };
         let end = (transfer.offset + self.chunk).min(transfer.data.len());
@@ -882,7 +888,10 @@ impl Owner {
             &transfer.data[transfer.offset..end],
         )?;
         if transfer.offset == transfer.data.len() {
-            self.transfers.remove(&key);
+            properties.remove(&property);
+            if properties.is_empty() {
+                self.transfers.remove(&window);
+            }
         } else {
             transfer.offset = end;
             transfer.deadline = Instant::now() + TIMEOUT;
