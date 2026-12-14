@@ -139,6 +139,32 @@ fn wayland_reads_plain_text_offer() {
 }
 
 #[test]
+fn wayland_offers_plain_text_aliases() {
+    let Some((_guard, clipboard)) = live() else {
+        return;
+    };
+    if !UNIX_DESKTOP || is_x11() {
+        return;
+    }
+    let reader = Clipboard::new().unwrap();
+    let text = "héllo ✓";
+    clipboard.set_text(text).unwrap();
+    for name in ["text/plain", "UTF8_STRING"] {
+        assert_eq!(
+            reader.get_raw(name).unwrap().as_deref(),
+            Some(text.as_bytes())
+        );
+    }
+    clipboard.set_html("<b>héllo</b> ✓", text).unwrap();
+    for name in ["text/plain", "UTF8_STRING"] {
+        assert_eq!(
+            reader.get_raw(name).unwrap().as_deref(),
+            Some(text.as_bytes())
+        );
+    }
+}
+
+#[test]
 fn html_round_trip() {
     let Some((_guard, clipboard)) = live() else {
         return;
