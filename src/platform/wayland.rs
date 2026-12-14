@@ -94,7 +94,7 @@ pub(crate) struct Wayland {
     sensitive: bool,
     commands: Sender<Command>,
     waker: Waker,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
     failure: Failure,
 }
 
@@ -182,7 +182,7 @@ impl Wayland {
             sensitive: options.sensitive,
             commands,
             waker,
-            thread: Some(thread),
+            thread: Mutex::new(Some(thread)),
             failure,
         })
     }
@@ -207,11 +207,17 @@ impl Wayland {
         Ok(None)
     }
 
+    /// The error after the event thread stopped. It waits for the thread,
+    /// which can drop a reply before it stores its error.
     fn stopped(&self) -> Error {
-        os(self
+        let mut thread = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(thread) = thread.take() {
+            let _ = thread.join();
+        }
+        let message = self
             .failure
-            .get()
-            .map_or("the Wayland event thread stopped", String::as_str))
+            .get_or_init(|| "the Wayland event thread stopped".to_owned());
+        Error::new(ErrorKind::Disconnected, message.clone())
     }
 }
 
@@ -275,7 +281,11 @@ impl Drop for Wayland {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Exit);
         self.waker.wake();
-        if let Some(thread) = self.thread.take() {
+        let thread = self
+            .thread
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(thread) = thread.take() {
             let _ = thread.join();
         }
     }
@@ -631,7 +641,10 @@ impl EventThread {
                 let _ = reply.send(self.state.offer().map(Offer::mimes).unwrap_or_default());
             }
             Command::Get(mime, reply) => {
-                let _ = reply.send(self.receive(mime));
+                let pipe = self.receive(mime);
+                // A flush error means that the connection failed, so it stops the thread.
+                flush(&self.conn)?;
+                let _ = reply.send(pipe.map(|pipe| pipe.map(|(reader, _writer)| reader)));
             }
             Command::Set(items, reply) => {
                 self.state.set(items, &self.qh);
@@ -644,7 +657,9 @@ impl EventThread {
         Ok(())
     }
 
-    fn receive(&self, mime: String) -> Result<Option<io::PipeReader>> {
+    /// Requests this MIME type into a new pipe. Keep the write end until the
+    /// request is flushed.
+    fn receive(&self, mime: String) -> Result<Option<(io::PipeReader, io::PipeWriter)>> {
         let Some(offer) = self.state.offer() else {
             return Ok(None);
         };
@@ -653,9 +668,7 @@ impl EventThread {
         }
         let (reader, writer) = io::pipe().map_err(os)?;
         both!(offer, offer => offer.receive(mime, writer.as_fd()));
-        flush(&self.conn)?;
-        drop(writer);
-        Ok(Some(reader))
+        Ok(Some((reader, writer)))
     }
 }
 
@@ -856,6 +869,39 @@ mod tests {
     }
 
     #[test]
+    fn dead_compositor_disconnects_the_clipboard() {
+        let (server_socket, client_socket) = UnixStream::pair().unwrap();
+        let mut compositor = Compositor::new(server_socket, 1);
+        let failure = Failure::default();
+        let conn = Connection::from_socket(client_socket).unwrap();
+        let wayland =
+            Wayland::from_connection(conn, &Options::default(), Arc::clone(&failure)).unwrap();
+        let clipboard = crate::Clipboard {
+            backend: Box::new(wayland),
+            failure,
+        };
+        clipboard.set_text("alpha").unwrap();
+
+        // The compositor thread drops its display, which closes the client socket.
+        compositor.stop().unwrap();
+        let error = clipboard.set_text("beta").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Disconnected, "{error}");
+        let error = clipboard.get_text().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Disconnected, "{error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("disconnected: Wayland connection failed:"),
+            "{error}"
+        );
+
+        let (mut compositor, wayland) = connect(1);
+        wayland.set(&[(Kind::Text, b"gamma")]).unwrap();
+        drop(wayland);
+        compositor.stop().unwrap();
+    }
+
+    #[test]
     fn write_offers_text_aliases_on_every_seat() {
         let (mut compositor, wayland) = connect(2);
 
@@ -869,6 +915,36 @@ mod tests {
         assert_eq!(selections, [(0, mimes.to_vec()), (1, mimes.to_vec())]);
         drop(wayland);
         compositor.stop().unwrap();
+    }
+
+    // On Linux, a peer's `shutdown(SHUT_RD)` makes the client's writes fail
+    // with EPIPE. The BSDs accept the writes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_read_request_disconnects_the_clipboard() {
+        use std::net::Shutdown;
+
+        let (server_socket, client_socket) = UnixStream::pair().unwrap();
+        // This copy keeps the socket open after the compositor closes its own.
+        let server_copy = server_socket.try_clone().unwrap();
+        let mut compositor = Compositor::new(server_socket, 1);
+        let failure = Failure::default();
+        let conn = Connection::from_socket(client_socket).unwrap();
+        let wayland =
+            Wayland::from_connection(conn, &Options::default(), Arc::clone(&failure)).unwrap();
+        let clipboard = crate::Clipboard {
+            backend: Box::new(wayland),
+            failure,
+        };
+        assert_eq!(clipboard.formats().unwrap(), [TEXT]);
+
+        // The client sees no hangup, so only the flush of its next request fails.
+        compositor.stop().unwrap();
+        server_copy.shutdown(Shutdown::Read).unwrap();
+        let error = clipboard.get_text().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Disconnected, "{error}");
+        let error = clipboard.formats().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Disconnected, "{error}");
     }
 
     #[test]
@@ -1202,6 +1278,7 @@ mod tests {
                     let index = *seat.data::<usize>().unwrap();
                     let device = data_init.init(id, index);
                     state.devices.push((index, device));
+                    state.offer(index, TEXT);
                 }
                 _ => {}
             }

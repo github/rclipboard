@@ -210,7 +210,7 @@ impl Clipboard {
 
     fn backend(&self) -> Result<&dyn Backend> {
         match self.failure.get() {
-            Some(message) => Err(Error::new(ErrorKind::Os, message.clone())),
+            Some(message) => Err(Error::new(ErrorKind::Disconnected, message.clone())),
             None => Ok(self.backend.as_ref()),
         }
     }
