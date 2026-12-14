@@ -152,7 +152,6 @@ impl Wayland {
             seats: Vec::new(),
             sources: Vec::new(),
             synced: true,
-            finished: false,
             writers: Writers::spawn()?,
         };
         for name in seats {
@@ -458,7 +457,6 @@ struct State {
     /// Our sources stay alive until the compositor cancels them.
     sources: Vec<(Source, Arc<Items<String>>)>,
     synced: bool,
-    finished: bool,
     writers: Writers,
 }
 
@@ -516,7 +514,6 @@ impl State {
             }
             both!(seat.control, (_, device) => device.destroy());
         }
-        self.finished = self.seats.is_empty();
     }
 
     /// Replaces the selection on every seat. Empty items clear it.
@@ -589,7 +586,7 @@ impl EventThread {
     fn serve(&mut self, commands: &Receiver<Command>, wakeup: &Wakeup) -> Result<()> {
         loop {
             self.queue.dispatch_pending(&mut self.state).map_err(os)?;
-            if self.state.finished {
+            if self.state.seats.is_empty() {
                 return Err(os("the compositor ended the data control device"));
             }
             if self.state.synced
@@ -891,6 +888,28 @@ mod tests {
         compositor.stop().unwrap();
     }
 
+    #[test]
+    fn write_survives_replacing_the_last_seat() {
+        let (mut compositor, wayland) = connect(1);
+        let seats = |compositor: &Compositor| -> Vec<usize> {
+            compositor
+                .selections
+                .try_iter()
+                .map(|(seat, _)| seat)
+                .collect()
+        };
+
+        // One flush sends `finished` for the last device and the new seat's
+        // global, so the client dispatches them together.
+        compositor.command(ServerCommand::ReplaceSeat(0));
+        wayland.set(&[(Kind::Text, b"one")]).unwrap();
+        seats(&compositor);
+        wayland.set(&[(Kind::Text, b"two")]).unwrap();
+        assert_eq!(seats(&compositor), [1]);
+        drop(wayland);
+        compositor.stop().unwrap();
+    }
+
     type ServerSource = ZwlrDataControlSourceV1;
 
     struct ServerState {
@@ -929,6 +948,8 @@ mod tests {
     enum ServerCommand {
         AddSeat,
         RemoveSeat(usize),
+        /// Removes the seat and adds a new one.
+        ReplaceSeat(usize),
         Stop,
     }
 
@@ -993,6 +1014,10 @@ mod tests {
                         match command_receiver.recv() {
                             Ok(ServerCommand::AddSeat) => state.add_seat(),
                             Ok(ServerCommand::RemoveSeat(index)) => state.remove_seat(index),
+                            Ok(ServerCommand::ReplaceSeat(index)) => {
+                                state.remove_seat(index);
+                                state.add_seat();
+                            }
                             Ok(ServerCommand::Stop) | Err(_) => return Ok(()),
                         }
                         display.flush_clients()?;
