@@ -751,7 +751,9 @@ impl Owner {
                 property: if converted { property } else { NONE },
             },
         )?;
-        self.progress();
+        if converted {
+            self.progress();
+        }
         Ok(())
     }
 
