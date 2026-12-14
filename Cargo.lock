@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "rclipboard"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "jni",
  "libc",
