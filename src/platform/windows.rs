@@ -13,7 +13,7 @@ use windows_sys::Win32::System::DataExchange::{
     GetClipboardFormatNameW, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::System::Ole::{
     CF_BITMAP, CF_DIB, CF_DIBV5, CF_DIF, CF_DSPBITMAP, CF_DSPENHMETAFILE, CF_DSPMETAFILEPICT,
@@ -186,7 +186,13 @@ impl Backend for Windows {
         if unsafe { EmptyClipboard() } == 0 {
             return Err(os_error("EmptyClipboard"));
         }
-        blocks.iter().try_for_each(|(id, block)| write(*id, block))
+        let result = blocks.iter().try_for_each(|(id, block)| write(*id, block));
+        if result.is_err() {
+            // Do not leave part of the data, or sensitive data without its marker.
+            // SAFETY: the clipboard is open.
+            unsafe { EmptyClipboard() };
+        }
+        result
     }
 }
 
@@ -296,8 +302,10 @@ fn copy(id: u32) -> Result<Option<Vec<u8>>> {
 fn write(id: u32, block: &[u8]) -> Result<()> {
     // A zero-byte block is discarded and cannot be locked.
     let block = if block.is_empty() { &[0] } else { block };
+    // Zeroed, because readers copy `GlobalSize` bytes and the block can be
+    // larger than requested.
     // SAFETY: plain allocation.
-    let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, block.len()) };
+    let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, block.len()) };
     if memory.is_null() {
         return Err(os_error("GlobalAlloc"));
     }
