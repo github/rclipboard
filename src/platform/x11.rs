@@ -1,5 +1,6 @@
 //! The X11 backend.
 
+use std::collections::HashMap;
 use std::io::{self, IoSlice};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -110,7 +111,7 @@ impl X11 {
             stored: None,
             claim: 0,
             pending: None,
-            transfers: Vec::new(),
+            transfers: HashMap::new(),
             handoff: None,
             exiting: false,
         };
@@ -499,8 +500,6 @@ struct Stored {
 
 /// An INCR transfer to one requestor property.
 struct Transfer {
-    requestor: Window,
-    property: Atom,
     target: Atom,
     data: Arc<[u8]>,
     offset: usize,
@@ -519,7 +518,7 @@ struct Owner {
     claim: SequenceNumber,
     /// New targets that wait for a server time before the claim.
     pending: Option<(Items<Atom>, Sender<Result<()>>)>,
-    transfers: Vec<Transfer>,
+    transfers: HashMap<(Window, Atom), Transfer>,
     /// The no-progress deadline of the clipboard-manager handoff.
     handoff: Option<Instant>,
     exiting: bool,
@@ -555,7 +554,7 @@ impl Owner {
                 busy = true;
             }
             let now = Instant::now();
-            self.transfers.retain(|transfer| transfer.deadline > now);
+            self.transfers.retain(|_, transfer| transfer.deadline > now);
             if self.handoff.is_some_and(|deadline| deadline <= now) {
                 self.handoff = None;
             }
@@ -567,7 +566,7 @@ impl Owner {
             }
             let deadline = self
                 .transfers
-                .iter()
+                .values()
                 .map(|transfer| transfer.deadline)
                 .chain(self.handoff)
                 .min();
@@ -713,7 +712,7 @@ impl Owner {
             }
             Event::Error(error) => self
                 .transfers
-                .retain(|transfer| transfer.requestor != error.bad_value),
+                .retain(|(requestor, _), _| *requestor != error.bad_value),
             _ => {}
         }
         Ok(())
@@ -811,17 +810,15 @@ impl Owner {
                 atoms.INCR,
                 &[u32::try_from(data.len()).unwrap_or(u32::MAX)],
             )?;
-            self.transfers.retain(|transfer| {
-                transfer.requestor != requestor || transfer.property != property
-            });
-            self.transfers.push(Transfer {
-                requestor,
-                property,
-                target,
-                data,
-                offset: 0,
-                deadline: Instant::now() + TIMEOUT,
-            });
+            self.transfers.insert(
+                (requestor, property),
+                Transfer {
+                    target,
+                    data,
+                    offset: 0,
+                    deadline: Instant::now() + TIMEOUT,
+                },
+            );
         } else {
             return Ok(false);
         }
@@ -872,14 +869,10 @@ impl Owner {
         window: Window,
         property: Atom,
     ) -> std::result::Result<(), ConnectionError> {
-        let Some(index) = self
-            .transfers
-            .iter()
-            .position(|transfer| transfer.requestor == window && transfer.property == property)
-        else {
+        let key = (window, property);
+        let Some(transfer) = self.transfers.get_mut(&key) else {
             return Ok(());
         };
-        let transfer = &mut self.transfers[index];
         let end = (transfer.offset + self.chunk).min(transfer.data.len());
         self.conn.change_property8(
             PropMode::APPEND,
@@ -889,7 +882,7 @@ impl Owner {
             &transfer.data[transfer.offset..end],
         )?;
         if transfer.offset == transfer.data.len() {
-            self.transfers.swap_remove(index);
+            self.transfers.remove(&key);
         } else {
             transfer.offset = end;
             transfer.deadline = Instant::now() + TIMEOUT;
