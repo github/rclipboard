@@ -23,7 +23,8 @@ pub enum ErrorKind {
     Os,
     /// The X11 or Wayland connection of this [`Clipboard`](crate::Clipboard)
     /// failed, or its event thread stopped. The `Clipboard` does not recover:
-    /// each later call returns this error. Create a new `Clipboard`.
+    /// each later call returns this error, unless it first rejects its input
+    /// with `InvalidInput`. Create a new `Clipboard`.
     Disconnected,
 }
 
