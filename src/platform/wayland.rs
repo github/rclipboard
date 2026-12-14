@@ -770,6 +770,7 @@ mod tests {
     use wayland_protocols_wlr::data_control::v1::server::{
         zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
         zwlr_data_control_manager_v1::{self, ZwlrDataControlManagerV1},
+        zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
         zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
     };
     use wayland_server::{
@@ -839,6 +840,36 @@ mod tests {
         wayland.set(&[(Kind::Text, b"gamma")]).unwrap();
         drop(wayland);
         compositor.stop().unwrap();
+    }
+
+    // On Linux, a peer's `shutdown(SHUT_RD)` makes the client's writes fail
+    // with EPIPE. The BSDs accept the writes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_read_request_disconnects_the_clipboard() {
+        use std::net::Shutdown;
+
+        let (server_socket, client_socket) = UnixStream::pair().unwrap();
+        // This copy keeps the socket open after the compositor closes its own.
+        let server_copy = server_socket.try_clone().unwrap();
+        let mut compositor = Compositor::new(server_socket);
+        let failure = Failure::default();
+        let conn = Connection::from_socket(client_socket).unwrap();
+        let wayland =
+            Wayland::from_connection(conn, &Options::default(), Arc::clone(&failure)).unwrap();
+        let clipboard = crate::Clipboard {
+            backend: Box::new(wayland),
+            failure,
+        };
+        assert_eq!(clipboard.formats().unwrap(), [TEXT]);
+
+        // The client sees no hangup, so only the flush of its next request fails.
+        compositor.stop().unwrap();
+        server_copy.shutdown(Shutdown::Read).unwrap();
+        let error = clipboard.get_text().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Disconnected, "{error}");
+        let error = clipboard.formats().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Disconnected, "{error}");
     }
 
     type ServerSource = ZwlrDataControlSourceV1;
@@ -980,11 +1011,11 @@ mod tests {
     impl Dispatch<ZwlrDataControlManagerV1, ()> for ServerState {
         fn request(
             _: &mut ServerState,
-            _: &Client,
+            client: &Client,
             _: &ZwlrDataControlManagerV1,
             request: zwlr_data_control_manager_v1::Request,
             _: &(),
-            _: &DisplayHandle,
+            handle: &DisplayHandle,
             data_init: &mut DataInit<'_, ServerState>,
         ) {
             match request {
@@ -992,7 +1023,18 @@ mod tests {
                     data_init.init(id, ());
                 }
                 zwlr_data_control_manager_v1::Request::GetDataDevice { id, .. } => {
-                    data_init.init(id, ());
+                    // Each new device starts with a text selection.
+                    let device = data_init.init(id, ());
+                    let offer = client
+                        .create_resource::<ZwlrDataControlOfferV1, (), ServerState>(
+                            handle,
+                            device.version(),
+                            (),
+                        )
+                        .unwrap();
+                    device.data_offer(&offer);
+                    offer.offer(TEXT.to_owned());
+                    device.selection(Some(&offer));
                 }
                 _ => {}
             }
@@ -1026,6 +1068,19 @@ mod tests {
             _: &Client,
             _: &ServerSource,
             _: <ServerSource as Resource>::Request,
+            _: &(),
+            _: &DisplayHandle,
+            _: &mut DataInit<'_, ServerState>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ZwlrDataControlOfferV1, ()> for ServerState {
+        fn request(
+            _: &mut ServerState,
+            _: &Client,
+            _: &ZwlrDataControlOfferV1,
+            _: <ZwlrDataControlOfferV1 as Resource>::Request,
             _: &(),
             _: &DisplayHandle,
             _: &mut DataInit<'_, ServerState>,
