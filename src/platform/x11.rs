@@ -24,7 +24,7 @@ use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
 
 use super::unix::{
     FILES, HTML, Items, MAX_TRANSFER_BYTES, PNG, RTF, TEXT, TIMEOUT, Waker, Wakeup, append_limited,
-    image, image_names, native_items, os, poll, waker,
+    image, image_names, native_items, os, oversized_transfer, poll, waker,
 };
 use super::{Backend, Failure, Kind};
 use crate::error::{Error, ErrorKind, Result};
@@ -440,40 +440,39 @@ impl Reader {
         if notify.property == NONE {
             return Ok(None);
         }
-        let reply = self.take_property()?;
+        let reply = self.take_property(MAX_TRANSFER_BYTES)?;
         if reply.type_ != self.atoms.INCR {
-            if reply.value.len() > MAX_TRANSFER_BYTES {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "clipboard data is too large",
-                ));
-            }
             return Ok(Some((reply.type_, reply.value)));
         }
         let mut data = Vec::new();
         loop {
             self.wait(|event| self.is_new_value(event))?;
-            let chunk = self.take_property()?;
+            let chunk = self.take_property(MAX_TRANSFER_BYTES - data.len())?;
             if chunk.value.is_empty() {
                 return Ok(Some((chunk.type_, data)));
             }
-            append_limited(&mut data, &chunk.value)?;
+            append_limited(&mut data, &chunk.value, MAX_TRANSFER_BYTES)?;
         }
     }
 
-    fn take_property(&self) -> Result<x11rb::protocol::xproto::GetPropertyReply> {
-        self.conn
+    fn take_property(&self, remaining: usize) -> Result<x11rb::protocol::xproto::GetPropertyReply> {
+        let reply = self
+            .conn
             .get_property(
                 true,
                 self.window,
                 self.atoms.RCLIPBOARD,
                 AtomEnum::ANY,
                 0,
-                (MAX_TRANSFER_BYTES / 4) as u32,
+                remaining.div_ceil(4) as u32,
             )
             .map_err(os)?
             .reply()
-            .map_err(os)
+            .map_err(os)?;
+        if reply.bytes_after != 0 || reply.value.len() > remaining {
+            return Err(oversized_transfer());
+        }
+        Ok(reply)
     }
 
     /// Waits for the first event that matches, with the no-progress limit.

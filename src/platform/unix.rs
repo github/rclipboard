@@ -42,17 +42,20 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 /// The maximum size accepted from a clipboard owner.
 pub(super) const MAX_TRANSFER_BYTES: usize = 1 << 30;
 
-fn transfer_size_allowed(size: usize) -> bool {
-    size <= MAX_TRANSFER_BYTES
+pub(super) fn oversized_transfer() -> Error {
+    Error::new(ErrorKind::Os, "clipboard data is too large")
 }
 
-pub(super) fn append_limited(data: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
+pub(super) fn append_limited(data: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<()> {
     let size = data
         .len()
         .checked_add(chunk.len())
-        .filter(|&size| transfer_size_allowed(size))
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "clipboard data is too large"))?;
-    data.reserve(size - data.len());
+        .filter(|&size| size <= limit)
+        .ok_or_else(oversized_transfer)?;
+    if size > data.capacity() {
+        let capacity = data.capacity().saturating_mul(2).min(limit).max(size);
+        data.try_reserve_exact(capacity - data.len()).map_err(os)?;
+    }
     data.extend_from_slice(chunk);
     Ok(())
 }
@@ -204,12 +207,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clipboard_transfer_limit_is_enforced() {
-        assert!(transfer_size_allowed(MAX_TRANSFER_BYTES));
-        assert!(!transfer_size_allowed(MAX_TRANSFER_BYTES + 1));
-
-        let mut data = vec![1];
-        append_limited(&mut data, &[2, 3]).unwrap();
-        assert_eq!(data, [1, 2, 3]);
+    fn clipboard_transfer_growth_stops_at_the_limit() {
+        let mut data = vec![1, 2, 3, 4];
+        append_limited(&mut data, &[5, 6], 6).unwrap();
+        assert_eq!(data, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(data.capacity(), 6);
+        let error = append_limited(&mut data, &[7], 6).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Os);
+        assert_eq!(data, [1, 2, 3, 4, 5, 6]);
     }
 }
