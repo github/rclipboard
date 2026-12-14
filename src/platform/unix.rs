@@ -39,6 +39,23 @@ fn is_set(name: &str) -> bool {
 
 /// The no-progress limit for transfers and handoffs (design rule 3).
 pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
+/// The maximum size accepted from a clipboard owner.
+pub(super) const MAX_TRANSFER_BYTES: usize = 1 << 30;
+
+fn transfer_size_allowed(size: usize) -> bool {
+    size <= MAX_TRANSFER_BYTES
+}
+
+pub(super) fn append_limited(data: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
+    let size = data
+        .len()
+        .checked_add(chunk.len())
+        .filter(|&size| transfer_size_allowed(size))
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "clipboard data is too large"))?;
+    data.reserve(size - data.len());
+    data.extend_from_slice(chunk);
+    Ok(())
+}
 
 pub(super) const TEXT: &str = "text/plain;charset=utf-8";
 pub(super) const HTML: &str = "text/html";
@@ -179,5 +196,20 @@ pub(super) fn poll<const N: usize>(
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_transfer_limit_is_enforced() {
+        assert!(transfer_size_allowed(MAX_TRANSFER_BYTES));
+        assert!(!transfer_size_allowed(MAX_TRANSFER_BYTES + 1));
+
+        let mut data = vec![1];
+        append_limited(&mut data, &[2, 3]).unwrap();
+        assert_eq!(data, [1, 2, 3]);
     }
 }

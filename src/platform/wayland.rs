@@ -28,8 +28,8 @@ use wayland_protocols_wlr::data_control::v1::client::{
 };
 
 use super::unix::{
-    FILES, HTML, Items, PNG, RTF, TEXT, TIMEOUT, Waker, Wakeup, image, image_names, native_items,
-    os, poll, waker,
+    FILES, HTML, Items, PNG, RTF, TEXT, TIMEOUT, Waker, Wakeup, append_limited, image, image_names,
+    native_items, os, poll, waker,
 };
 use super::{Backend, Failure, Kind};
 use crate::error::{Error, ErrorKind, Result};
@@ -332,7 +332,7 @@ fn read_all(pipe: io::PipeReader) -> Result<Vec<u8>> {
     loop {
         match pipe.read(&mut buf) {
             Ok(0) => return Ok(data),
-            Ok(n) => data.extend_from_slice(&buf[..n]),
+            Ok(n) => append_limited(&mut data, &buf[..n])?,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 let [ready] = poll([pipe.as_fd()], libc::POLLIN, Some(Instant::now() + TIMEOUT))
                     .map_err(os)?;

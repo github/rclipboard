@@ -23,8 +23,8 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
 
 use super::unix::{
-    FILES, HTML, Items, PNG, RTF, TEXT, TIMEOUT, Waker, Wakeup, image, image_names, native_items,
-    os, poll, waker,
+    FILES, HTML, Items, MAX_TRANSFER_BYTES, PNG, RTF, TEXT, TIMEOUT, Waker, Wakeup, append_limited,
+    image, image_names, native_items, os, poll, waker,
 };
 use super::{Backend, Failure, Kind};
 use crate::error::{Error, ErrorKind, Result};
@@ -442,6 +442,12 @@ impl Reader {
         }
         let reply = self.take_property()?;
         if reply.type_ != self.atoms.INCR {
+            if reply.value.len() > MAX_TRANSFER_BYTES {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "clipboard data is too large",
+                ));
+            }
             return Ok(Some((reply.type_, reply.value)));
         }
         let mut data = Vec::new();
@@ -451,7 +457,7 @@ impl Reader {
             if chunk.value.is_empty() {
                 return Ok(Some((chunk.type_, data)));
             }
-            data.extend_from_slice(&chunk.value);
+            append_limited(&mut data, &chunk.value)?;
         }
     }
 
@@ -463,7 +469,7 @@ impl Reader {
                 self.atoms.RCLIPBOARD,
                 AtomEnum::ANY,
                 0,
-                u32::MAX / 4,
+                (MAX_TRANSFER_BYTES / 4) as u32,
             )
             .map_err(os)?
             .reply()
