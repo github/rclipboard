@@ -155,7 +155,7 @@ impl Wayland {
             writers: Writers::spawn()?,
         };
         for name in seats {
-            state.add_seat(&globals.registry().bind(name, 1, &qh, ()), &qh);
+            state.add_seat(name, &globals.registry().bind(name, 1, &qh, ()), &qh);
         }
         queue.roundtrip(&mut state).map_err(os)?;
         if primary && !state.has_primary {
@@ -461,6 +461,8 @@ struct State {
 }
 
 struct Seat {
+    /// The registry name of the seat global.
+    name: u32,
     control: Control,
     /// The current offer of the configured selection on this seat.
     offer: Option<Offer>,
@@ -473,11 +475,12 @@ impl Seat {
 }
 
 impl State {
-    fn add_seat(&mut self, seat: &WlSeat, qh: &QueueHandle<State>) {
+    fn add_seat(&mut self, name: u32, seat: &WlSeat, qh: &QueueHandle<State>) {
         let control = both!(&self.manager, manager, wrap => {
             wrap((manager.clone(), manager.get_data_device(seat, qh, ())))
         });
         self.seats.push(Seat {
+            name,
             control,
             offer: None,
         });
@@ -505,9 +508,10 @@ impl State {
         }
     }
 
-    /// The compositor ended a device, as it does when its seat goes away.
-    fn device_finished(&mut self, device: &ObjectId) {
-        if let Some(index) = self.seats.iter().position(|seat| seat.id() == *device) {
+    /// Drops the first seat that matches. A seat goes away with a `finished`
+    /// event on its device, a `global_remove` for its name, or both.
+    fn remove_seat(&mut self, matches: impl Fn(&Seat) -> bool) {
+        if let Some(index) = self.seats.iter().position(matches) {
             let seat = self.seats.remove(index);
             if let Some(offer) = seat.offer {
                 offer.destroy();
@@ -664,13 +668,16 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
         _: &Connection,
         qh: &QueueHandle<State>,
     ) {
-        // A seat that goes away ends its device, which `device_finished` handles.
-        if let wl_registry::Event::Global {
-            name, interface, ..
-        } = event
-            && interface == WlSeat::interface().name
-        {
-            state.add_seat(&registry.bind(name, 1, qh, ()), qh);
+        match event {
+            wl_registry::Event::Global {
+                name, interface, ..
+            } if interface == WlSeat::interface().name => {
+                state.add_seat(name, &registry.bind(name, 1, qh, ()), qh);
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                state.remove_seat(|seat| seat.name == name);
+            }
+            _ => {}
         }
     }
 }
@@ -733,7 +740,9 @@ macro_rules! dispatch {
                     $device::Event::PrimarySelection { id } => {
                         state.selection(&device.id(), true, id.map(Family::$variant))
                     }
-                    $device::Event::Finished => state.device_finished(&device.id()),
+                    $device::Event::Finished => {
+                        state.remove_seat(|seat| seat.id() == device.id())
+                    }
                     _ => {}
                 }
             }
@@ -806,6 +815,7 @@ mod tests {
     use wayland_protocols_wlr::data_control::v1::server::{
         zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
         zwlr_data_control_manager_v1::{self, ZwlrDataControlManagerV1},
+        zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
         zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
     };
     use wayland_server::{
@@ -910,7 +920,35 @@ mod tests {
         compositor.stop().unwrap();
     }
 
+    #[test]
+    fn seat_goes_away_with_its_global() {
+        let (mut compositor, wayland) = connect(2);
+        let seats = |compositor: &Compositor| -> Vec<usize> {
+            compositor
+                .selections
+                .try_iter()
+                .map(|(seat, _)| seat)
+                .collect()
+        };
+        compositor.command(ServerCommand::Offer(0, "zero"));
+        compositor.command(ServerCommand::Offer(1, "one"));
+        // `set` waits for a roundtrip, so the client has seen both offers.
+        wayland.set(&[(Kind::Text, b"a")]).unwrap();
+        assert_eq!(wayland.formats().unwrap(), ["zero"]);
+
+        // Some compositors remove a seat's global without `finished`.
+        compositor.command(ServerCommand::RemoveGlobal(0));
+        wayland.set(&[(Kind::Text, b"b")]).unwrap();
+        seats(&compositor);
+        wayland.set(&[(Kind::Text, b"c")]).unwrap();
+        assert_eq!(seats(&compositor), [1]);
+        assert_eq!(wayland.formats().unwrap(), ["one"]);
+        drop(wayland);
+        compositor.stop().unwrap();
+    }
+
     type ServerSource = ZwlrDataControlSourceV1;
+    type ServerOffer = ZwlrDataControlOfferV1;
 
     struct ServerState {
         handle: DisplayHandle,
@@ -939,8 +977,31 @@ mod tests {
                 device.finished();
             }
             self.devices.retain(|(seat, _)| *seat != index);
+            self.remove_global(index);
+        }
+
+        /// Removes the seat's global and leaves its devices alone, as Smithay does.
+        fn remove_global(&mut self, index: usize) {
             if let Some(global) = self.seats[index].take() {
                 self.handle.remove_global::<ServerState>(global);
+            }
+        }
+
+        /// Sends the seat's devices a selection that offers `mime`.
+        fn offer(&mut self, index: usize, mime: &str) {
+            for (_, device) in self.devices.iter().filter(|(seat, _)| *seat == index) {
+                let offer = device
+                    .client()
+                    .unwrap()
+                    .create_resource::<ServerOffer, _, ServerState>(
+                        &self.handle,
+                        device.version(),
+                        (),
+                    )
+                    .unwrap();
+                device.data_offer(&offer);
+                offer.offer(mime.to_owned());
+                device.selection(Some(&offer));
             }
         }
     }
@@ -948,6 +1009,9 @@ mod tests {
     enum ServerCommand {
         AddSeat,
         RemoveSeat(usize),
+        RemoveGlobal(usize),
+        /// Sets the seat's selection to an offer of this MIME type.
+        Offer(usize, &'static str),
         /// Removes the seat and adds a new one.
         ReplaceSeat(usize),
         Stop,
@@ -1014,6 +1078,8 @@ mod tests {
                         match command_receiver.recv() {
                             Ok(ServerCommand::AddSeat) => state.add_seat(),
                             Ok(ServerCommand::RemoveSeat(index)) => state.remove_seat(index),
+                            Ok(ServerCommand::RemoveGlobal(index)) => state.remove_global(index),
+                            Ok(ServerCommand::Offer(index, mime)) => state.offer(index, mime),
                             Ok(ServerCommand::ReplaceSeat(index)) => {
                                 state.remove_seat(index);
                                 state.add_seat();
@@ -1186,6 +1252,19 @@ mod tests {
             if let zwlr_data_control_source_v1::Request::Offer { mime_type } = request {
                 mimes.lock().unwrap().push(mime_type);
             }
+        }
+    }
+
+    impl Dispatch<ServerOffer, ()> for ServerState {
+        fn request(
+            _: &mut ServerState,
+            _: &Client,
+            _: &ServerOffer,
+            _: <ServerOffer as Resource>::Request,
+            _: &(),
+            _: &DisplayHandle,
+            _: &mut DataInit<'_, ServerState>,
+        ) {
         }
     }
 }
