@@ -1,6 +1,6 @@
 //! The X11 backend.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IoSlice};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -112,6 +112,7 @@ impl X11 {
             claim: 0,
             pending: None,
             transfers: BTreeMap::new(),
+            deadlines: BTreeSet::new(),
             handoff: None,
             exiting: false,
         };
@@ -519,6 +520,7 @@ struct Owner {
     /// New targets that wait for a server time before the claim.
     pending: Option<(Items<Atom>, Sender<Result<()>>)>,
     transfers: BTreeMap<Window, BTreeMap<Atom, Transfer>>,
+    deadlines: BTreeSet<(Instant, Window, Atom)>,
     /// The no-progress deadline of the clipboard-manager handoff.
     handoff: Option<Instant>,
     exiting: bool,
@@ -554,10 +556,7 @@ impl Owner {
                 busy = true;
             }
             let now = Instant::now();
-            self.transfers.retain(|_, properties| {
-                properties.retain(|_, transfer| transfer.deadline > now);
-                !properties.is_empty()
-            });
+            self.expire_transfers(now);
             if self.handoff.is_some_and(|deadline| deadline <= now) {
                 self.handoff = None;
             }
@@ -568,10 +567,10 @@ impl Owner {
                 continue;
             }
             let deadline = self
-                .transfers
-                .values()
-                .flat_map(BTreeMap::values)
-                .map(|transfer| transfer.deadline)
+                .deadlines
+                .first()
+                .map(|&(deadline, _, _)| deadline)
+                .into_iter()
                 .chain(self.handoff)
                 .min();
             poll(
@@ -715,7 +714,7 @@ impl Owner {
                 self.handoff = None;
             }
             Event::Error(error) if error.error_kind == X11ErrorKind::Window => {
-                self.transfers.remove(&error.bad_value);
+                self.remove_window_transfers(error.bad_value);
             }
             _ => {}
         }
@@ -814,15 +813,18 @@ impl Owner {
                 atoms.INCR,
                 &[u32::try_from(data.len()).unwrap_or(u32::MAX)],
             )?;
+            self.remove_transfer(requestor, property);
+            let deadline = Instant::now() + TIMEOUT;
             self.transfers.entry(requestor).or_default().insert(
                 property,
                 Transfer {
                     target,
                     data,
                     offset: 0,
-                    deadline: Instant::now() + TIMEOUT,
+                    deadline,
                 },
             );
+            self.deadlines.insert((deadline, requestor, property));
         } else {
             return Ok(false);
         }
@@ -873,13 +875,16 @@ impl Owner {
         window: Window,
         property: Atom,
     ) -> std::result::Result<(), ConnectionError> {
-        let Some(properties) = self.transfers.get_mut(&window) else {
+        let Some(transfer) = self
+            .transfers
+            .get_mut(&window)
+            .and_then(|properties| properties.get_mut(&property))
+        else {
             return Ok(());
         };
-        let Some(transfer) = properties.get_mut(&property) else {
-            return Ok(());
-        };
+        let old_deadline = transfer.deadline;
         let end = (transfer.offset + self.chunk).min(transfer.data.len());
+        let finished = transfer.offset == transfer.data.len();
         self.conn.change_property8(
             PropMode::APPEND,
             window,
@@ -887,17 +892,49 @@ impl Owner {
             transfer.target,
             &transfer.data[transfer.offset..end],
         )?;
-        if transfer.offset == transfer.data.len() {
-            properties.remove(&property);
-            if properties.is_empty() {
-                self.transfers.remove(&window);
-            }
+        if finished {
+            self.remove_transfer(window, property);
         } else {
             transfer.offset = end;
-            transfer.deadline = Instant::now() + TIMEOUT;
+            let deadline = Instant::now() + TIMEOUT;
+            transfer.deadline = deadline;
+            self.deadlines.remove(&(old_deadline, window, property));
+            self.deadlines.insert((deadline, window, property));
         }
         self.progress();
         Ok(())
+    }
+
+    fn expire_transfers(&mut self, now: Instant) {
+        while let Some(&(deadline, window, property)) = self.deadlines.first() {
+            if deadline > now {
+                break;
+            }
+            self.remove_transfer(window, property);
+        }
+    }
+
+    fn remove_transfer(&mut self, window: Window, property: Atom) {
+        let removed = self
+            .transfers
+            .get_mut(&window)
+            .and_then(|properties| properties.remove(&property));
+        if let Some(transfer) = removed {
+            self.deadlines
+                .remove(&(transfer.deadline, window, property));
+            if self.transfers.get(&window).is_some_and(BTreeMap::is_empty) {
+                self.transfers.remove(&window);
+            }
+        }
+    }
+
+    fn remove_window_transfers(&mut self, window: Window) {
+        if let Some(properties) = self.transfers.remove(&window) {
+            for (property, transfer) in properties {
+                self.deadlines
+                    .remove(&(transfer.deadline, window, property));
+            }
+        }
     }
 
     fn progress(&mut self) {
